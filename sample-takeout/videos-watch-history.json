@@ -1,0 +1,8 @@
+[
+ {"title": "Big Buck Bunny - Official Trailer", "titleUrl": "https://www.youtube.com/watch?v=aqz-KE-bpKQ", "descriptionText": "The awesome open source movie from the Blender Institute.", "subtitle": [{"name": "Blender"}], "time": "2023-04-01 12:30:00 UTC"},
+ {"title": "Python Tutorial for Beginners - Full Course", "titleUrl": "https://www.youtube.com/watch?v=rHux0gMZ3Eg", "descriptionText": "Learn Python programming from scratch in this complete course.", "subtitle": [{"name": "CodeAcademy"}], "time": "2024-01-15 09:00:00 UTC"},
+ {"title": "Cooking Perfect Pasta Carbonara", "titleUrl": "https://www.youtube.com/watch?v=3AAdKl1UYZs", "descriptionText": "Italian food made easy - authentic carbonara recipe.", "subtitle": [{"name": "FoodTV"}], "time": "2024-05-05 18:20:00 UTC"},
+ {"title": "Python Advanced Typing with mypy", "titleUrl": "https://www.youtube.com/watch?v=e_9JcgLcaOk", "descriptionText": "Static typing for Python, deep dive.", "subtitle": [{"name": "CodeAcademy"}], "time": "2022-02-02 14:00:00 UTC"},
+ {"title": "Relaxing Jazz for Focus", "titleUrl": "https://www.youtube.com/watch?v=Dx5qFachd3A", "descriptionText": "Smooth jazz piano for studying and working.", "subtitle": [{"name": "Coffee Shop Vibes"}], "time": "2023-11-11 08:00:00 UTC"},
+ {"title": "How Git Works - Explained Simply", "titleUrl": "https://www.youtube.com/watch?v=SWYqp7iY_Tc", "descriptionText": "Understand git internals: objects, refs, and commits.", "subtitle": [{"name": "DevSimplified"}], "time": "2024-03-20 20:15:00 UTC"}
+]

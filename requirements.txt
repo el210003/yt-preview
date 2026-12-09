@@ -1,0 +1,2 @@
+# No third-party dependencies required — the app uses only the Python
+# standard library (Python 3.10+). This file exists for compatibility.

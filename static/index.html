@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>YouTube Title Browser</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <!-- Hero / search -->
+  <section id="hero">
+    <h1><span class="logo">▶</span> YouTube Title Browser</h1>
+    <p class="tagline">Search YouTube and browse titles with full preview context.</p>
+
+    <div class="search-bar">
+      <svg class="icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+        <path fill="currentColor" d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 4.99L20.49 19zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14"/>
+      </svg>
+      <input id="search" type="search" placeholder="Search YouTube…"
+             autocomplete="off" autofocus>
+      <button id="search-btn">Search</button>
+    </div>
+
+    <div class="sort-row" role="group" aria-label="Sort results">
+      <span class="sort-label">Sort</span>
+      <button class="sort-btn" data-sort="relevance">Relevance</button>
+      <button class="sort-btn active" data-sort="newest">Newest</button>
+      <button class="sort-btn" data-sort="oldest">Oldest</button>
+    </div>
+  </section>
+
+  <!-- Status line -->
+  <div id="status" class="hidden"></div>
+
+  <!-- Results grid -->
+  <main>
+    <div id="grid"></div>
+    <div id="empty" class="hidden">
+      <div class="empty-icon">🔍</div>
+      <p>Type a query above and press <strong>Search</strong> or <strong>Enter</strong>.</p>
+    </div>
+  </main>
+
+  <!-- Preview modal -->
+  <dialog id="modal">
+    <button id="modal-close" aria-label="Close">✕</button>
+    <img id="pv-thumb" alt="">
+    <h2 id="pv-title"></h2>
+    <div class="pv-badges">
+      <span id="pv-channel" class="badge channel"></span>
+      <span id="pv-duration" class="badge hidden"></span>
+      <span id="pv-views" class="badge hidden"></span>
+      <span id="pv-date" class="badge hidden"></span>
+    </div>
+    <p id="pv-snippet"></p>
+    <a id="pv-url" href="#" target="_blank" rel="noopener"></a>
+    <div class="pv-actions">
+      <a id="pv-open" class="btn-primary" href="#" target="_blank" rel="noopener">Open on YouTube ↗</a>
+      <button id="pv-copy" class="btn-ghost">Copy link</button>
+    </div>
+    <div id="copy-feedback" class="hidden">Link copied ✓</div>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>
