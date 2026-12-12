@@ -76,6 +76,25 @@ If the category page cannot be read, the panel falls back to the general list an
 says so ("Category trends are unavailable …"). Upstream failures are reported as an
 error (HTTP 502) and are never cached as an empty list.
 
+Three failure modes are kept apart:
+
+- **502** — the upstream could not be read (network error, or a body that cannot be
+  parsed: a truncated response, a captive portal, an error page served with HTTP 200).
+  Google always publishes trends, so an unreadable body is never reported as
+  "no trends right now". A transport failure is remembered for 45 s so a burst of
+  requests does not hammer Google; an unreadable body is not remembered, because the
+  next request may well get a good one.
+- **503 + `Retry-After`** — the server is too busy to queue more upstream requests.
+  That is not an upstream failure: it is never cached (a busy moment must not turn
+  into a 45 s outage for that key) and it never degrades into the general list.
+- **200 with an empty list** — only when the feed was read successfully and really
+  has no items.
+
+`GET /api/trends` also accepts `?refresh=1`, which skips the server-side cache
+for that `(location, category)` key (the fresh value is written back). That is what
+the "↻ Refresh" button uses, so it really re-reads the upstream instead of
+returning the cached list for up to five minutes.
+
 ## Project structure
 
 ```

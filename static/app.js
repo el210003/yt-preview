@@ -207,7 +207,6 @@ const trendsState = {
   category: DEFAULT_CATEGORY,
   source: "",            // "rss" | "category" | "fallback"
   categoryUnavailable: false,
-  categoriesAvailable: true,
   notice: "",
   activeIndex: -1,
   requestId: 0,
@@ -219,6 +218,11 @@ function currentGeo() {
 
 function currentCategory() {
   return els.trendsCategory.value || DEFAULT_CATEGORY;
+}
+
+function currentCategoryId() {
+  const opt = els.trendsCategory.options[els.trendsCategory.selectedIndex];
+  return opt && opt.dataset.id ? opt.dataset.id : "";
 }
 
 function trendsAreFresh() {
@@ -246,7 +250,14 @@ function loadTrendsPrefs() {
   }
   if (!prefs || typeof prefs !== "object") return;
   if (hasOption(els.trendsGeo, prefs.geo)) els.trendsGeo.value = prefs.geo;
-  if (hasOption(els.trendsCategory, prefs.category)) els.trendsCategory.value = prefs.category;
+  if (hasOption(els.trendsCategory, prefs.category)) {
+    els.trendsCategory.value = prefs.category;
+  } else if (prefs.categoryId) {
+    // The label may have changed upstream - fall back to the id.
+    const match = [...els.trendsCategory.options]
+      .find((o) => o.dataset.id === String(prefs.categoryId));
+    if (match) els.trendsCategory.value = match.value;
+  }
 }
 
 function saveTrendsPrefs() {
@@ -254,6 +265,7 @@ function saveTrendsPrefs() {
     localStorage.setItem(TRENDS_PREFS_KEY, JSON.stringify({
       geo: currentGeo(),
       category: currentCategory(),
+      categoryId: currentCategoryId(),
     }));
   } catch {
     // storage may be unavailable (private mode); the selection still works
@@ -271,8 +283,13 @@ function renderTrendsMeta() {
   const category = trendsState.category || DEFAULT_CATEGORY;
   const label = category === DEFAULT_CATEGORY ? "All categories" : category;
   els.trendsContext.textContent = `${label} · ${geoLabel()}`;
-  els.trendsGeo.disabled = false;
-  els.trendsCategory.disabled = !trendsState.categoriesAvailable;
+}
+
+// Only http(s) links are rendered: escapeHTML() escapes quotes but not a
+// "javascript:" scheme, which would turn the href into a script URL.
+function safeHref(url) {
+  const value = String(url || "").trim();
+  return /^https?:\/\//i.test(value) ? value : "";
 }
 
 function renderTrendsDropdown() {
@@ -298,46 +315,71 @@ function renderTrendsDropdown() {
     return;
   }
   if (state.status === "loaded") {
-    dd.innerHTML = notice + state.items.map((t, i) => `
+    const rows = state.items.map((t, i) => {
+      const href = safeHref(t.link);
+      return `
       <div class="trends-item" role="option" id="trends-option-${i}" tabindex="-1"
            aria-selected="${i === state.activeIndex}" data-index="${i}"
            data-keyword="${escapeHTML(t.keyword)}">
         <span class="trends-keyword">${escapeHTML(t.keyword)}</span>
         <span class="trends-side">
           ${t.traffic ? `<span class="trends-traffic">${escapeHTML(t.traffic)}</span>` : ""}
-          ${t.link ? `<a class="trends-link" href="${escapeHTML(t.link)}" target="_blank"
+          ${href ? `<a class="trends-link" href="${escapeHTML(href)}" target="_blank"
                         rel="noopener" title="Open on Google Trends"
                         aria-label="Open ${escapeHTML(t.keyword)} on Google Trends">↗</a>` : ""}
         </span>
-      </div>`).join("");
+      </div>`;
+    });
+    dd.innerHTML = notice + rows.join("");
   }
 }
 
 // The server tells us the category it actually resolved; keep the select
 // and the label in sync with the data we got back.
+//
+// The list is merged, never replaced: a category that upstream renames
+// must not silently change the options under the user or reset the
+// selection. Unknown categories are added, known ones keep their place
+// and their id is refreshed.
 function applyServerCategories(categories) {
   if (!Array.isArray(categories) || !categories.length) return;
   const current = currentCategory();
-  const frag = document.createDocumentFragment();
-  const all = document.createElement("option");
-  all.value = DEFAULT_CATEGORY;
-  all.textContent = "All categories";
-  frag.appendChild(all);
+  const currentId = currentCategoryId();
+
+  const server = new Map();
   categories.forEach((c) => {
-    if (!c || !c.name) return;
-    const opt = document.createElement("option");
-    opt.value = String(c.name);
-    opt.textContent = String(c.name);
-    opt.dataset.id = String(c.id ?? "");
-    frag.appendChild(opt);
+    if (c && c.name) server.set(String(c.name), String(c.id ?? ""));
   });
-  els.trendsCategory.replaceChildren(frag);
-  els.trendsCategory.value = hasOption(els.trendsCategory, current) ? current : DEFAULT_CATEGORY;
+
+  [...els.trendsCategory.options].forEach((opt) => {
+    if (opt.value === DEFAULT_CATEGORY) return;
+    const id = server.get(opt.value);
+    if (id !== undefined) opt.dataset.id = id;  // refresh a changed id
+  });
+
+  server.forEach((id, name) => {
+    if (hasOption(els.trendsCategory, name)) return;
+    const opt = document.createElement("option");
+    opt.value = name;
+    opt.textContent = name;
+    opt.dataset.id = id;
+    els.trendsCategory.appendChild(opt);
+  });
+
+  if (hasOption(els.trendsCategory, current)) {
+    els.trendsCategory.value = current;
+  } else if (currentId) {
+    // The label changed upstream - keep the category by its id.
+    const match = [...els.trendsCategory.options].find((o) => o.dataset.id === currentId);
+    els.trendsCategory.value = match ? match.value : DEFAULT_CATEGORY;
+  } else {
+    els.trendsCategory.value = DEFAULT_CATEGORY;
+  }
 }
 
 // ------------------------------------------------------------ loading
 
-async function loadTrends({ force = false } = {}) {
+async function loadTrends({ force = false, refresh = false } = {}) {
   const geo = currentGeo();
   const category = currentCategory();
   const changed = geo !== trendsState.geo || category !== trendsState.category;
@@ -355,8 +397,11 @@ async function loadTrends({ force = false } = {}) {
   renderTrendsDropdown();
 
   try {
-    const res = await fetch(
-      `/api/trends?geo=${encodeURIComponent(geo)}&category=${encodeURIComponent(category)}`);
+    // "refresh" makes the server skip its own cache for this key, so the
+    // ↻ Refresh button really re-reads the upstream.
+    const query = new URLSearchParams({ geo, category });
+    if (refresh) query.set("refresh", "1");
+    const res = await fetch(`/api/trends?${query.toString()}`);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
     if (requestId !== trendsState.requestId) return;  // a newer request won
@@ -373,7 +418,6 @@ async function loadTrends({ force = false } = {}) {
     trendsState.loadedAt = Date.now();
     trendsState.source = String(data.source || "");
     trendsState.categoryUnavailable = data.categoryUnavailable === true;
-    trendsState.categoriesAvailable = data.categoriesAvailable !== false;
 
     applyServerCategories(data.categories);
     if (data.category && hasOption(els.trendsCategory, data.category)) {
@@ -472,7 +516,9 @@ els.trendsCategory.addEventListener("change", () => {
 
 els.trendsRefresh.addEventListener("click", (e) => {
   e.stopPropagation();
-  loadTrends({ force: true });
+  // Skip the server cache as well, otherwise the button could return the
+  // very same list for up to five minutes.
+  loadTrends({ force: true, refresh: true });
 });
 
 els.trendsDropdown.addEventListener("click", (e) => {

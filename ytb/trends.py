@@ -26,9 +26,22 @@ Failure handling
 -----------------
 :class:`TrendsError` separates "the upstream call failed" (the HTTP layer
 answers ``502``) from "the upstream worked but there is nothing to show"
-(the HTTP layer answers ``200`` with an empty list). A category that
-cannot be read degrades to the general list and says so via the
-``"fallback"`` source; it never empties or breaks the general list.
+(the HTTP layer answers ``200`` with an empty list). A body that cannot be
+read at all (a truncated response, a captive portal, an error page served
+with HTTP 200) is an upstream failure too - Google always publishes
+trends, so an unreadable body is never reported as "no trends".
+
+:class:`TrendsBusy` is raised when the server refuses to queue more
+upstream requests. That is *not* an upstream failure: it is never cached
+and the HTTP layer answers ``503`` with a ``Retry-After`` header.
+
+:class:`TrendsUnreadable` is raised when the upstream answered but the
+body could not be read. It is an upstream failure (``502``), but it is
+not negatively cached either: the next request may well get a good body.
+
+A category that cannot be read degrades to the general list and says so
+via the ``"fallback"`` source; it never empties or breaks the general
+list.
 
 Outbound traffic is bounded on purpose: a bounded cache (max 64 entries),
 a negative cache for failures (45 s), a semaphore that allows at most
@@ -146,13 +159,25 @@ class TrendsError(RuntimeError):
     """
 
 
-class _Uncacheable(Exception):
-    """Internal: the result may be returned but must not be cached."""
+class TrendsBusy(TrendsError):
+    """The server is too busy to talk to Google right now.
 
-    def __init__(self, items, source):
-        super().__init__("uncacheable result")
-        self.items = items
-        self.source = source
+    This is *not* an upstream failure: the upstream may be perfectly
+    healthy, we simply refused to queue more requests. It is therefore
+    never cached (a busy moment must not turn into a 45 s outage for that
+    key) and the HTTP layer answers ``503`` with a ``Retry-After`` header
+    instead of ``502``.
+    """
+
+
+class TrendsUnreadable(TrendsError):
+    """The upstream answered, but its body could not be read.
+
+    A truncated response, a captive portal or an error page served with
+    HTTP 200 all look like this. It is an upstream failure (the HTTP
+    layer answers ``502``) and it is never cached: an unreadable body
+    says nothing about the next request.
+    """
 
 
 class _Entry:
@@ -273,10 +298,10 @@ def _http_get(url: str, timeout: float, accept: str = _FEED_ACCEPT) -> str:
 
     Raises ``urllib.error.URLError``/``HTTPError``/``TimeoutError``/``OSError``
     on transport problems, ``ValueError`` on non-2xx status and
-    ``TrendsError`` when too many requests are already in flight.
+    :class:`TrendsBusy` when too many requests are already in flight.
     """
     if not _fetch_slots.acquire(timeout=FETCH_QUEUE_TIMEOUT):
-        raise TrendsError("too many concurrent upstream requests")
+        raise TrendsBusy("too many concurrent upstream requests")
     try:
         req = urllib.request.Request(
             url,
@@ -396,8 +421,6 @@ def _parse_category_menu(doc: str) -> dict[str, int]:
         end = doc.find("</ul>", match.end())
         block = doc[match.end():end if end > 0 else len(doc)]
     else:
-        fallback = _DATA_VALUE_RE.search(doc)  # placeholder, refined below
-        del fallback
         anchor = doc.find('data-value="0"')
         if anchor > 0:
             start = doc.rfind("<ul", 0, anchor)
@@ -485,13 +508,12 @@ def _cache_put(key: tuple[str, str], entry: _Entry) -> None:
         if key not in _cache and len(_cache) >= MAX_CACHE_ENTRIES:
             oldest = min(_cache, key=lambda k: _cache[k].stamp)
             _cache.pop(oldest, None)
-            _key_locks.pop(oldest, None)
         _cache[key] = entry
-        # Drop locks of keys that are no longer cached.
-        for stale in [k for k in _key_locks if k not in _cache]:
-            lock = _key_locks.get(stale)
-            if lock is not None and not lock.locked():
-                _key_locks.pop(stale, None)
+        # NOTE: the per-key locks are never popped. A lock that is dropped
+        # while a thread is about to enter it breaks the single-flight
+        # guarantee (two callers would then fetch the same key). The lock
+        # table is bounded anyway: the key space is the allow-listed
+        # locations x the resolved category names.
 
 
 def _key_lock(key: tuple[str, str]) -> threading.Lock:
@@ -508,6 +530,7 @@ def _cached(
     ttl: float,
     failure_ttl: float,
     fallback_ttl: float | None = None,
+    refresh: bool = False,
 ):
     """Run *loader* through the shared cache.
 
@@ -516,24 +539,39 @@ def _cached(
     fails fast instead of hammering Google. A degraded result (the
     general list standing in for a broken category) is only cached for
     *fallback_ttl*, so it does not stay sticky for the whole TTL.
-    """
-    entry = _cache_get(key)
-    if entry is not None:
-        if entry.error is not None:
-            raise TrendsError(entry.error)
-        return entry.items, entry.source
 
-    with _key_lock(key):
+    With *refresh* the cached entry is ignored (but the fresh value is
+    written back) - that is what the "↻ Refresh" button uses.
+
+    A :class:`TrendsBusy` rejection is never cached: a busy moment is not
+    an upstream failure and must not poison the key. Neither is a
+    :class:`TrendsUnreadable` body: the upstream answered, the body was
+    simply unreadable, and the next request may well get a good one.
+    """
+    if not refresh:
         entry = _cache_get(key)
         if entry is not None:
             if entry.error is not None:
                 raise TrendsError(entry.error)
             return entry.items, entry.source
 
+    with _key_lock(key):
+        if not refresh:
+            entry = _cache_get(key)
+            if entry is not None:
+                if entry.error is not None:
+                    raise TrendsError(entry.error)
+                return entry.items, entry.source
+
         try:
             items, source = loader()
-        except _Uncacheable as exc:
-            return exc.items, exc.source
+        except TrendsBusy:
+            # Busy is not a failure of the upstream - never cache it.
+            raise
+        except TrendsUnreadable:
+            # The upstream answered but the body was unreadable - never
+            # cache it either.
+            raise
         except TrendsError as exc:
             _cache_put(key, _Entry(time.monotonic(), None, None, str(exc), failure_ttl))
             raise
@@ -580,10 +618,14 @@ def _load_rss(geo: str, timeout: float) -> tuple[list[dict], str]:
     try:
         root = ET.fromstring(text)
     except ET.ParseError as exc:
-        # Broken upstream: report "nothing to show" but do not cache it, so
-        # a later request can recover.
-        _log(f"malformed RSS feed for geo={geo}: {exc}")
-        raise _Uncacheable([], "rss") from exc
+        # The body could not be read. That is an upstream failure (502),
+        # not "there are no trends" - Google always publishes trends, so an
+        # unreadable body is a captive portal, a truncated response or an
+        # error page served with HTTP 200. It is not cached: the next
+        # request may well get a good one.
+        message = f"the RSS feed for geo={geo} could not be read: {exc}"
+        _log(message)
+        raise TrendsUnreadable(message) from exc
 
     items = _items_from_root(root)
     for item in items:
@@ -592,7 +634,13 @@ def _load_rss(geo: str, timeout: float) -> tuple[list[dict], str]:
     return items, "rss"
 
 
-def _load_category(geo: str, name: str, cid: int, timeout: float) -> tuple[list[dict], str]:
+def _load_category(
+    geo: str,
+    name: str,
+    cid: int,
+    timeout: float,
+    refresh: bool = False,
+) -> tuple[list[dict], str]:
     """Fetch the per-category page and return its rows."""
     url = PAGE_URL.format(
         geo=urllib.parse.quote(geo, safe=""),
@@ -600,18 +648,22 @@ def _load_category(geo: str, name: str, cid: int, timeout: float) -> tuple[list[
     )
     try:
         text = _http_get(url, timeout, accept=_HTML_ACCEPT)
+    except TrendsBusy:
+        # Busy is not a broken category: let it through so the client can
+        # retry instead of silently getting the general list.
+        raise
     except TrendsError as exc:
         _log(f"category page failed for geo={geo} category={name}: {exc}")
-        return _fallback_to_general(geo, timeout)
+        return _fallback_to_general(geo, timeout, refresh)
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError) as exc:
         _log(f"category page failed for geo={geo} category={name}: {exc}")
-        return _fallback_to_general(geo, timeout)
+        return _fallback_to_general(geo, timeout, refresh)
 
     try:
         rows, live_map = _parse_trends_page(text)
     except TrendsError as exc:
         _log(f"category page parse failed for geo={geo} category={name}: {exc}")
-        return _fallback_to_general(geo, timeout)
+        return _fallback_to_general(geo, timeout, refresh)
 
     if live_map:
         _store_live_categories(geo, live_map)
@@ -621,7 +673,7 @@ def _load_category(geo: str, name: str, cid: int, timeout: float) -> tuple[list[
     selected = [row for row in rows if cid in row["categories"]]
     if not selected:
         _log(f"category page had no rows for geo={geo} category={name} (id={cid})")
-        return _fallback_to_general(geo, timeout)
+        return _fallback_to_general(geo, timeout, refresh)
 
     return (
         [
@@ -636,22 +688,27 @@ def _load_category(geo: str, name: str, cid: int, timeout: float) -> tuple[list[
     )
 
 
-def _fallback_to_general(geo: str, timeout: float) -> tuple[list[dict], str]:
+def _fallback_to_general(geo: str, timeout: float, refresh: bool = False) -> tuple[list[dict], str]:
     """Serve the general list when a category cannot be read.
 
     Raises :class:`TrendsError` when even the general list is unavailable.
     """
-    items = fetch_trends(geo, timeout)
+    items = fetch_trends(geo, timeout, refresh=refresh)
     return items, "fallback"
 
 
-def fetch_trends(geo: str = "US", timeout: float = DEFAULT_TIMEOUT) -> list[dict]:
+def fetch_trends(
+    geo: str = "US",
+    timeout: float = DEFAULT_TIMEOUT,
+    refresh: bool = False,
+) -> list[dict]:
     """Return the general ("All categories") trending keywords for *geo*.
 
     Each dict has keys ``keyword``, ``traffic`` and ``link``. Raises
     :class:`TrendsError` when the upstream call fails (the HTTP layer then
-    answers ``502``); returns an empty list when the feed is fine but has
-    no items.
+    answers ``502``) or :class:`TrendsBusy` when the server is too busy
+    (answered with ``503``); returns an empty list when the feed is fine
+    but has no items.
     """
     geo = _normalize_geo(geo) or DEFAULT_GEO
     key = (geo.lower(), "all")
@@ -660,6 +717,7 @@ def fetch_trends(geo: str = "US", timeout: float = DEFAULT_TIMEOUT) -> list[dict
         lambda: _load_rss(geo, timeout),
         FEED_TTL_SECONDS,
         FAILURE_TTL_SECONDS,
+        refresh=refresh,
     )
     return items
 
@@ -668,27 +726,30 @@ def fetch_category_trends(
     geo: str = "US",
     category: str = ALL_CATEGORIES,
     timeout: float = DEFAULT_TIMEOUT,
+    refresh: bool = False,
 ) -> tuple[list[dict], str]:
     """Return ``(items, source)`` for a location and a category.
 
     ``source`` is ``"rss"`` for the general list, ``"category"`` when the
     per-category page was used and ``"fallback"`` when the category could
     not be read and the general list was served instead. Raises
-    :class:`TrendsError` when nothing at all could be fetched.
+    :class:`TrendsError` when nothing at all could be fetched and
+    :class:`TrendsBusy` when the server was too busy to try.
     """
     geo = _normalize_geo(geo) or DEFAULT_GEO
     name, cid = _resolve_category(geo, category, _live_categories(geo))
     if cid is None:
-        items = fetch_trends(geo, timeout)
+        items = fetch_trends(geo, timeout, refresh=refresh)
         return items, "rss"
 
     key = (geo.lower(), name.lower())
     return _cached(
         key,
-        lambda: _load_category(geo, name, cid, timeout),
+        lambda: _load_category(geo, name, cid, timeout, refresh),
         PAGE_TTL_SECONDS,
         FAILURE_TTL_SECONDS,
         fallback_ttl=FAILURE_TTL_SECONDS,
+        refresh=refresh,
     )
 
 
@@ -696,23 +757,25 @@ def get_trends(
     geo: str = "US",
     category: str = ALL_CATEGORIES,
     timeout: float = DEFAULT_TIMEOUT,
+    refresh: bool = False,
 ) -> dict:
     """Build the payload served by ``GET /api/trends``.
 
     Invalid input never raises: an unknown location falls back to
     ``DEFAULT_GEO`` and an unknown category to "All". The payload always
     has a ``trends`` list; ``source`` says where the data came from
-    (``"rss"``, ``"category"`` or ``"fallback"``).
+    (``"rss"``, ``"category"`` or ``"fallback"``). With *refresh* the
+    server-side cache is bypassed (the fresh value is written back).
     """
     geo = _normalize_geo(geo) or DEFAULT_GEO
     name, cid = _resolve_category(geo, category, _live_categories(geo))
 
     if cid is None:
-        items = fetch_trends(geo, timeout)
+        items = fetch_trends(geo, timeout, refresh=refresh)
         source = "rss"
         category_unavailable = False
     else:
-        items, source = fetch_category_trends(geo, name, timeout)
+        items, source = fetch_category_trends(geo, name, timeout, refresh=refresh)
         category_unavailable = source == "fallback"
         # The page may have told us a newer id for this category (ids are
         # not stable); report the id that was actually used.
@@ -738,7 +801,6 @@ def get_trends(
         "categoryId": cid,
         "source": source,
         "categoryUnavailable": category_unavailable,
-        "categoriesAvailable": bool(categories),
         "categories": categories,
     }
 

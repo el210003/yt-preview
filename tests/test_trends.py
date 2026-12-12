@@ -1,9 +1,13 @@
 """Tests for ytb.trends — no network access, the HTTP layer is stubbed."""
 
+import json
 import os
 import re
+import threading
 import unittest
 import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
 from unittest import mock
 
 from ytb import trends
@@ -11,7 +15,9 @@ from ytb.trends import (
     MAX_CACHE_ENTRIES,
     STATIC_CATEGORIES,
     SUPPORTED_GEOS,
+    TrendsBusy,
     TrendsError,
+    TrendsUnreadable,
 )
 
 FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "trends_page.html")
@@ -244,10 +250,30 @@ class TestFailureHandling(TrendsTestBase):
         # the second call failed fast, without a second upstream request
         self.assertEqual(len(fake.rss_calls), 1)
 
-    def test_malformed_feed_is_reported_as_empty_and_not_cached(self):
+    def test_malformed_feed_is_an_error_and_is_not_cached(self):
+        # An unreadable body is an upstream failure (the API answers 502),
+        # not "there are no trends" - and it is not cached.
         fake = FakeHTTP(rss="<rss><channel><item>")
         with mock.patch.object(trends, "_http_get", fake):
-            self.assertEqual(trends.fetch_trends("US"), [])
+            with self.assertRaises(TrendsUnreadable) as ctx:
+                trends.fetch_trends("US")
+        self.assertIn("could not be read", str(ctx.exception).lower())
+        # it is a TrendsError, so the HTTP layer answers 502
+        self.assertIsInstance(ctx.exception, TrendsError)
+        self.assertIsNone(trends._cache.get(("us", "all")))
+
+    def test_malformed_feed_is_not_cached_on_the_category_path_either(self):
+        # The category page is broken, so the fallback runs, and the
+        # general list is unreadable: neither key may remember the error.
+        def broken(url, timeout, accept=None):
+            if "/trending/rss" in url:
+                return "<rss><channel><item>"
+            raise urllib.error.URLError("category page is down")
+
+        with mock.patch.object(trends, "_http_get", broken):
+            with self.assertRaises(TrendsUnreadable):
+                trends.get_trends(geo="US", category="Technology")
+        self.assertIsNone(trends._cache.get(("us", "technology")))
         self.assertIsNone(trends._cache.get(("us", "all")))
 
 
@@ -297,6 +323,158 @@ class TestCategoryPage(TrendsTestBase):
         self.assertTrue(items)
 
 
+class TestBusyHandling(TrendsTestBase):
+    """A busy server is not an upstream failure."""
+
+    def test_busy_rejection_is_not_negatively_cached(self):
+        calls = []
+
+        def flaky(url, timeout, accept=None):
+            calls.append(url)
+            if len(calls) == 1:
+                raise TrendsBusy("too many concurrent upstream requests")
+            return RSS
+
+        with mock.patch.object(trends, "_http_get", flaky):
+            with self.assertRaises(TrendsBusy):
+                trends.fetch_trends("US")
+            # the busy rejection must not be cached ...
+            self.assertIsNone(trends._cache.get(("us", "all")))
+            # ... and the next call has to be served normally
+            items = trends.fetch_trends("US")
+        self.assertTrue(items)
+        self.assertEqual(len(calls), 2)
+
+    def test_busy_is_not_converted_into_a_fallback_list(self):
+        def busy(url, timeout, accept=None):
+            raise TrendsBusy("too many concurrent upstream requests")
+
+        with mock.patch.object(trends, "_http_get", busy):
+            with self.assertRaises(TrendsBusy):
+                trends.fetch_category_trends("US", "Technology")
+        # the busy rejection must not poison the category key either
+        self.assertIsNone(trends._cache.get(("us", "technology")))
+
+    def test_busy_from_the_fallback_is_not_cached_either(self):
+        # The category page is broken (so the fallback runs) and the
+        # general list is busy: the busy error has to travel all the way
+        # out and must not be cached on either key.
+        def busy_on_rss(url, timeout, accept=None):
+            if "/trending/rss" in url:
+                raise TrendsBusy("too many concurrent upstream requests")
+            raise urllib.error.URLError("category page is down")
+
+        with mock.patch.object(trends, "_http_get", busy_on_rss):
+            with self.assertRaises(TrendsBusy):
+                trends.get_trends(geo="US", category="Technology")
+        self.assertIsNone(trends._cache.get(("us", "technology")))
+        self.assertIsNone(trends._cache.get(("us", "all")))
+
+    def test_busy_is_not_an_upstream_failure(self):
+        # TrendsBusy is a TrendsError, but the two must stay apart: only
+        # a real upstream failure is negatively cached.
+        self.assertTrue(issubclass(TrendsBusy, TrendsError))
+        self.assertFalse(issubclass(TrendsError, TrendsBusy))
+
+
+class TestRefresh(TrendsTestBase):
+    def test_refresh_bypasses_the_cache_read(self):
+        fake = FakeHTTP()
+        with mock.patch.object(trends, "_http_get", fake):
+            trends.fetch_trends("US")
+            trends.fetch_trends("US")
+            self.assertEqual(len(fake.rss_calls), 1)
+            trends.fetch_trends("US", refresh=True)
+        self.assertEqual(len(fake.rss_calls), 2)
+
+    def test_refresh_still_writes_the_cache(self):
+        fake = FakeHTTP()
+        with mock.patch.object(trends, "_http_get", fake):
+            trends.fetch_trends("US", refresh=True)
+            # the refreshed value was written back, so this one is cached
+            trends.fetch_trends("US")
+        self.assertEqual(len(fake.rss_calls), 1)
+
+
+class TestHttpStatusCodes(TrendsTestBase):
+    """The HTTP layer maps the error types to the right status codes."""
+
+    def serve(self):
+        import app
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), app.make_handler())
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def get(self, port, path):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=10) as resp:
+                return resp.status, dict(resp.headers), resp.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers), exc.read()
+
+    def test_busy_answers_503_with_retry_after(self):
+        port = self.serve()
+
+        def busy(url, timeout, accept=None):
+            raise TrendsBusy("too many concurrent upstream requests")
+
+        with mock.patch.object(trends, "_http_get", busy):
+            status, headers, body = self.get(port, "/api/trends?geo=US&category=All")
+        self.assertEqual(status, 503)
+        self.assertEqual(headers.get("Retry-After"), "5")
+        payload = json.loads(body.decode("utf-8"))
+        self.assertIn("busy", payload["error"].lower())
+        self.assertNotIn("unavailable", payload["error"].lower())
+
+    def test_malformed_feed_answers_502(self):
+        # An unreadable body is an upstream failure, not an empty list.
+        port = self.serve()
+
+        def malformed(url, timeout, accept=None):
+            return "<rss><channel><item>"
+
+        with mock.patch.object(trends, "_http_get", malformed):
+            status, headers, body = self.get(port, "/api/trends?geo=US&category=All")
+        self.assertEqual(status, 502)
+        payload = json.loads(body.decode("utf-8"))
+        self.assertIn("error", payload)
+
+    def test_upstream_failure_answers_502(self):
+        port = self.serve()
+
+        def broken(url, timeout, accept=None):
+            raise urllib.error.URLError("boom")
+
+        with mock.patch.object(trends, "_http_get", broken):
+            status, headers, body = self.get(port, "/api/trends?geo=US&category=All")
+        self.assertEqual(status, 502)
+        payload = json.loads(body.decode("utf-8"))
+        self.assertIn("error", payload)
+
+    def test_ok_answers_200_with_the_trends_key(self):
+        port = self.serve()
+        fake = FakeHTTP()
+        with mock.patch.object(trends, "_http_get", fake):
+            status, headers, body = self.get(port, "/api/trends?geo=US&category=All")
+        self.assertEqual(status, 200)
+        payload = json.loads(body.decode("utf-8"))
+        self.assertIn("trends", payload)
+
+    def test_refresh_query_parameter_is_accepted(self):
+        port = self.serve()
+        fake = FakeHTTP()
+        with mock.patch.object(trends, "_http_get", fake):
+            self.get(port, "/api/trends?geo=US&category=All")
+            self.get(port, "/api/trends?geo=US&category=All")
+            self.assertEqual(len(fake.rss_calls), 1)
+            self.get(port, "/api/trends?geo=US&category=All&refresh=1")
+        self.assertEqual(len(fake.rss_calls), 2)
+
+
 class TestApiPayload(TrendsTestBase):
     def test_payload_shape(self):
         fake = FakeHTTP(page=load_fixture())
@@ -306,6 +484,9 @@ class TestApiPayload(TrendsTestBase):
             self.assertIn(key, payload)
         self.assertIsInstance(payload["trends"], list)
         self.assertEqual(payload["source"], "rss")
+        # the static category list always resolves, so the flag that used
+        # to disable the picker is gone
+        self.assertNotIn("categoriesAvailable", payload)
 
     def test_invalid_input_never_raises(self):
         fake = FakeHTTP(page=load_fixture())
@@ -349,6 +530,13 @@ class TestUiContract(TrendsTestBase):
         options = re.findall(r'<option value="([^"]+)"', select.group(0))
         self.assertEqual(options[0], "All")
         self.assertEqual(sorted(options[1:]), sorted(STATIC_CATEGORIES))
+
+    def test_category_options_carry_the_static_ids(self):
+        html = self.read_static("index.html")
+        select = re.search(r'<select id="trends-category".*?</select>', html, re.DOTALL)
+        pairs = re.findall(r'<option value="([^"]+)"(?: data-id="(\d+)")?', select.group(0))
+        mapping = {name: int(cid) for name, cid in pairs if cid}
+        self.assertEqual(mapping, STATIC_CATEGORIES)
 
 
 if __name__ == "__main__":
