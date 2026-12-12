@@ -9,6 +9,7 @@ the asset urls with a build id and reports that build id at runtime.
 import json
 import os
 import re
+import shutil
 import tempfile
 import threading
 import unittest
@@ -70,7 +71,14 @@ class StaticServerTestBase(unittest.TestCase):
 
 
 class TestCachePolicy(StaticServerTestBase):
-    """Static files must never be served from a stale browser cache."""
+    """Static files must never be served from a stale browser cache.
+
+    The assets (app.js, style.css) are served by SimpleHTTPRequestHandler:
+    they carry a Last-Modified and the server honours If-Modified-Since for
+    them, but it sends no ETag and ignores If-None-Match - see
+    test_if_none_match_is_ignored_for_assets. The HTML is served by the
+    application itself and honours If-None-Match and If-Modified-Since.
+    """
 
     def test_index_html_is_not_cached_stale(self):
         port = self.serve()
@@ -121,7 +129,9 @@ class TestCachePolicy(StaticServerTestBase):
         self.assertEqual(headers.get("Cache-Control"), EXPECTED_CACHE_CONTROL)
         self.assertEqual(body, b"")
 
-    def test_conditional_request_with_the_etag_answers_304(self):
+    def test_conditional_request_with_the_etag_answers_304_for_the_html(self):
+        # Only the HTML carries an ETag - the assets do not, see
+        # test_if_none_match_is_ignored_for_assets.
         port = self.serve()
         status, headers, _ = self.get(port, "/")
         self.assertEqual(status, 200)
@@ -133,11 +143,62 @@ class TestCachePolicy(StaticServerTestBase):
         self.assertEqual(headers.get("Cache-Control"), EXPECTED_CACHE_CONTROL)
 
     def test_a_changed_file_is_sent_again(self):
+        # The server honours If-Modified-Since for assets: an unchanged file
+        # is answered with 304, a changed file with 200 and the new content.
+        # The file is changed in a copy of the static directory, so the
+        # repository is never touched and the copy disappears with the
+        # temporary directory.
+        import app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            static = os.path.join(tmp, "static")
+            shutil.copytree(STATIC_DIR, static)
+            with mock.patch.object(app, "STATIC_DIR", static):
+                port = self.serve()
+                status, headers, body = self.get(port, "/app.js")
+                self.assertEqual(status, 200)
+                last_modified = headers.get("Last-Modified")
+                self.assertTrue(last_modified, "the server must send Last-Modified")
+
+                # unchanged -> 304, nothing is sent again
+                status, headers, body = self.get(
+                    port, "/app.js", {"If-Modified-Since": last_modified}
+                )
+                self.assertEqual(status, 304)
+                self.assertEqual(body, b"")
+
+                # changed -> 200 with the new content
+                path = os.path.join(static, "app.js")
+                old_mtime = os.path.getmtime(path)
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write("\n// changed by the test\n")
+                # the mtime has to be strictly newer than the Last-Modified
+                # the server sent, otherwise the answer would still be 304
+                os.utime(path, (old_mtime + 2, old_mtime + 2))
+
+                status, headers, body = self.get(
+                    port, "/app.js", {"If-Modified-Since": last_modified}
+                )
+                self.assertEqual(status, 200)
+                self.assertIn(b"changed by the test", body)
+                self.assertEqual(headers.get("Cache-Control"), EXPECTED_CACHE_CONTROL)
+
+    def test_if_none_match_is_ignored_for_assets(self):
+        # Documents the asymmetry between the assets and the HTML: the
+        # assets are served by SimpleHTTPRequestHandler, which sends no ETag
+        # and ignores If-None-Match - the file is sent again. Only the HTML
+        # (served by the application) answers 304 for an If-None-Match.
         port = self.serve()
-        status, headers, _ = self.get(port, "/app.js")
-        etag = headers.get("ETag")
-        status, _, _ = self.get(port, "/app.js", {"If-None-Match": '"stale"'})
+        status, headers, body = self.get(port, "/app.js")
         self.assertEqual(status, 200)
+        self.assertIsNone(headers.get("ETag"), "the assets carry no ETag")
+
+        status, headers, body = self.get(
+            port, "/app.js", {"If-None-Match": '"whatever"'}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(body, "the asset is sent again")
+        self.assertEqual(headers.get("Cache-Control"), EXPECTED_CACHE_CONTROL)
 
 
 class TestApiPolicy(StaticServerTestBase):
@@ -221,17 +282,26 @@ class TestBuildId(StaticServerTestBase):
         self.assertRegex(app.build_id(), r"^[0-9a-f]{12}$")
 
 
-class TestClientContract(unittest.TestCase):
-    """The client has to survive a page whose markup does not match it."""
+class TestClientSourceSmokeChecks(unittest.TestCase):
+    """Source level smoke checks for the client.
+
+    These tests assert that certain constructs are still present in the
+    source of static/app.js and static/index.html - they do NOT prove that
+    the client behaves in a given way. The behaviour of the client (the
+    dropdown fallback, the guarded click handler, the client-vs-server build
+    comparison) is verified by the browser observations listed in the
+    description of PR #4, not by this suite.
+    """
 
     @staticmethod
     def read_static(name):
         with open(os.path.join(STATIC_DIR, name), encoding="utf-8") as fh:
             return fh.read()
 
-    def test_the_client_falls_back_to_the_dropdown(self):
-        # Older markup hides the dropdown itself instead of a panel around
-        # it - the client has to toggle the dropdown in that case.
+    def test_the_source_contains_the_dropdown_fallback(self):
+        # Source check: trendsContainer() mentions the panel first and the
+        # dropdown second, so the dropdown is the fallback for markup without
+        # a panel.
         script = self.read_static("app.js")
         match = re.search(r"function trendsContainer\(\) \{(.*?)\n\}", script, re.DOTALL)
         self.assertIsNotNone(match)
@@ -243,18 +313,24 @@ class TestClientContract(unittest.TestCase):
             body.index("els.trendsPanel"), body.index("els.trendsDropdown")
         )
 
-    def test_the_client_reports_a_failing_trends_feature(self):
+    def test_the_source_contains_the_trending_failure_message(self):
+        # Source check: the client has a showTrendsError() helper and the
+        # message it uses when the click handler fails.
         script = self.read_static("app.js")
         self.assertIn("showTrendsError", script)
         self.assertIn("Trending failed", script)
 
-    def test_the_client_compares_its_build_with_the_server_build(self):
+    def test_the_source_contains_the_build_comparison(self):
+        # Source check: the client reads the server build at runtime and has
+        # a message for the case that the two builds differ.
         script = self.read_static("app.js")
         self.assertIn("/api/version", script)
         self.assertIn("CLIENT_BUILD", script)
         self.assertIn("Client out of date", script)
 
-    def test_the_html_carries_the_build_placeholder(self):
+    def test_the_html_source_contains_the_build_placeholder(self):
+        # Source check: the server replaces this placeholder with the build
+        # id when it serves the HTML.
         html = self.read_static("index.html")
         self.assertIn('name="app-build"', html)
         self.assertIn("__BUILD_ID__", html)
