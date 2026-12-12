@@ -22,8 +22,63 @@
       <div class="trends-wrap">
         <button id="trends-btn" type="button" aria-haspopup="listbox"
                 aria-expanded="false" aria-controls="trends-dropdown">🔥 Trending</button>
-        <div id="trends-dropdown" class="trends-dropdown hidden" role="listbox"
-             aria-label="Trending keywords" tabindex="-1"></div>
+        <div id="trends-panel" class="trends-panel hidden">
+          <div class="trends-controls">
+            <label class="trends-control">
+              <span class="trends-control-label">Location</span>
+              <select id="trends-geo" aria-label="Trend location">
+                <option value="US">United States</option>
+                <option value="TW">Taiwan</option>
+                <option value="HK">Hong Kong</option>
+                <option value="JP">Japan</option>
+                <option value="GB">United Kingdom</option>
+                <option value="KR">South Korea</option>
+                <option value="DE">Germany</option>
+                <option value="FR">France</option>
+                <option value="SG">Singapore</option>
+                <option value="AU">Australia</option>
+                <option value="CA">Canada</option>
+                <option value="IN">India</option>
+                <option value="IT">Italy</option>
+                <option value="ES">Spain</option>
+                <option value="BR">Brazil</option>
+                <option value="MX">Mexico</option>
+              </select>
+            </label>
+            <label class="trends-control">
+              <span class="trends-control-label">Category</span>
+              <select id="trends-category" aria-label="Trend category">
+                <option value="All">All categories</option>
+                <option value="Autos and Vehicles">Autos and Vehicles</option>
+                <option value="Beauty and Fashion">Beauty and Fashion</option>
+                <option value="Business and Finance">Business and Finance</option>
+                <option value="Climate">Climate</option>
+                <option value="Entertainment">Entertainment</option>
+                <option value="Food and Drink">Food and Drink</option>
+                <option value="Games">Games</option>
+                <option value="Health">Health</option>
+                <option value="Hobbies and Leisure">Hobbies and Leisure</option>
+                <option value="Jobs and Education">Jobs and Education</option>
+                <option value="Law and Government">Law and Government</option>
+                <option value="Other">Other</option>
+                <option value="Pets and Animals">Pets and Animals</option>
+                <option value="Politics">Politics</option>
+                <option value="Science">Science</option>
+                <option value="Shopping">Shopping</option>
+                <option value="Sports">Sports</option>
+                <option value="Technology">Technology</option>
+                <option value="Travel and Transportation">Travel and Transportation</option>
+              </select>
+            </label>
+          </div>
+          <div class="trends-meta">
+            <span id="trends-context" class="trends-context">All categories · United States</span>
+            <button id="trends-refresh" type="button" class="trends-refresh"
+                    title="Reload trends">↻ Refresh</button>
+          </div>
+          <div id="trends-dropdown" class="trends-dropdown" role="listbox"
+               aria-label="Trending keywords" tabindex="0"></div>
+        </div>
       </div>
       <button id="search-btn">Search</button>
     </div>

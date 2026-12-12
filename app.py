@@ -19,7 +19,7 @@ import sys
 import urllib.parse
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
-from ytb.trends import fetch_trends
+from ytb.trends import TrendsError, get_trends
 from ytb.youtube_search import YouTubeSearchError, fetch_full_description, search_youtube
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -75,11 +75,20 @@ def make_handler():
 
         def _api_trends(self, parsed):
             qs = urllib.parse.parse_qs(parsed.query)
-            geo = (qs.get("geo") or ["US"])[0].strip() or "US"
-            # fetch_trends() never raises; it logs and returns [] on errors
-            # so the response shape stays {"trends": [...]} like /api/youtube.
-            trends = fetch_trends(geo=geo)
-            return self._send_json({"trends": trends})
+            geo = (qs.get("geo") or [""])[0]
+            category = (qs.get("category") or [""])[0]
+            # get_trends() never raises for invalid input: an unknown
+            # location falls back to "US" and an unknown category to "All".
+            # It only raises TrendsError when the upstream call itself
+            # failed, which is answered with 502 (like /api/youtube) so the
+            # UI can tell "no trends" from "Google is down".
+            try:
+                payload = get_trends(geo=geo, category=category)
+            except TrendsError as exc:
+                return self._send_json({"error": f"Trends unavailable: {exc}"}, status=502)
+            except Exception as exc:  # noqa: BLE001 — never drop the connection
+                return self._send_json({"error": f"Trends error: {exc}"}, status=502)
+            return self._send_json(payload)
 
         def _send_json(self, payload, status=200):
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
