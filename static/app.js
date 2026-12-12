@@ -183,56 +183,126 @@ function setBadge(el, value) {
 
 // ---------------------------------------------------------------- trends
 
-let trendsLoaded = false;
+// Trends refresh window. The server caches upstream for ~5 minutes; we
+// keep the client cache in sync so users see new trends without a reload
+// but don't re-fetch on every dropdown open.
+const TRENDS_TTL_MS = 5 * 60 * 1000;
+const trendsState = { status: "idle", items: [], loadedAt: 0, error: "" };
 
-async function toggleTrends() {
-  const isOpen = !els.trendsDropdown.classList.contains("hidden");
-  if (isOpen) return closeTrends();
+function trendsAreFresh() {
+  return trendsState.status === "loaded"
+      && trendsState.items.length > 0
+      && Date.now() - trendsState.loadedAt < TRENDS_TTL_MS;
+}
 
-  els.trendsDropdown.classList.remove("hidden");
-  els.trendsBtn.setAttribute("aria-expanded", "true");
-  if (trendsLoaded) return;
+function renderTrendsDropdown() {
+  const dd = els.trendsDropdown;
+  const state = trendsState;
+  if (state.status === "loading") {
+    dd.innerHTML = `<div class="trends-msg">Loading trends…</div>`;
+    return;
+  }
+  if (state.status === "error") {
+    dd.innerHTML = `<div class="trends-msg">Failed to load trends: ${escapeHTML(state.error)}</div>`;
+    return;
+  }
+  if (state.status === "loaded" && state.items.length === 0) {
+    dd.innerHTML = `<div class="trends-msg">No trending keywords right now.</div>`;
+    return;
+  }
+  if (state.status === "loaded") {
+    dd.innerHTML = state.items.map((t) => `
+      <div class="trends-item" role="option" tabindex="0" data-keyword="${escapeHTML(t.keyword)}">
+        <span class="trends-keyword">${escapeHTML(t.keyword)}</span>
+        ${t.traffic ? `<span class="trends-traffic">${escapeHTML(t.traffic)}</span>` : ""}
+      </div>`).join("");
+  }
+}
 
-  els.trendsDropdown.innerHTML = `<div class="trends-msg">Loading trends…</div>`;
+async function loadTrends({ force = false } = {}) {
+  if (trendsState.status === "loading") return;
+  if (!force && trendsAreFresh()) return;
+
+  trendsState.status = "loading";
+  trendsState.error = "";
+  renderTrendsDropdown();
+
   try {
     const res = await fetch("/api/trends");
     const data = await res.json();
-    if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
-    const trends = data.trends || [];
-    trendsLoaded = true;
-    if (!trends.length) {
-      els.trendsDropdown.innerHTML = `<div class="trends-msg">No trending keywords right now.</div>`;
-      return;
-    }
-    els.trendsDropdown.innerHTML = trends.map((t) => `
-      <button class="trends-item" role="option" data-keyword="${escapeHTML(t.keyword)}">
-        <span class="trends-keyword">${escapeHTML(t.keyword)}</span>
-        ${t.traffic ? `<span class="trends-traffic">${escapeHTML(t.traffic)}</span>` : ""}
-      </button>`).join("");
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    const trends = Array.isArray(data.trends) ? data.trends : [];
+    trendsState.items = trends
+      .filter((t) => t && typeof t.keyword === "string" && t.keyword.trim())
+      .map((t) => ({
+        keyword: String(t.keyword).trim(),
+        traffic: String(t.traffic || "").trim(),
+        link: String(t.link || "").trim(),
+      }));
+    trendsState.status = "loaded";
+    trendsState.loadedAt = Date.now();
   } catch (err) {
-    els.trendsDropdown.innerHTML = `<div class="trends-msg">Failed to load trends: ${escapeHTML(err.message)}</div>`;
+    trendsState.status = "error";
+    trendsState.error = err.message || String(err);
+    trendsState.items = [];
+  }
+  renderTrendsDropdown();
+}
+
+function openTrends() {
+  els.trendsDropdown.classList.remove("hidden");
+  els.trendsBtn.setAttribute("aria-expanded", "true");
+  if (!trendsAreFresh() && trendsState.status !== "loading") {
+    loadTrends();
   }
 }
 
 function closeTrends() {
+  if (els.trendsDropdown.classList.contains("hidden")) return;
   els.trendsDropdown.classList.add("hidden");
   els.trendsBtn.setAttribute("aria-expanded", "false");
 }
 
+function toggleTrends() {
+  const isOpen = !els.trendsDropdown.classList.contains("hidden");
+  if (isOpen) closeTrends(); else openTrends();
+}
+
 // ---------------------------------------------------------------- events
 
-els.trendsBtn.addEventListener("click", toggleTrends);
+els.trendsBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  toggleTrends();
+});
 
 document.addEventListener("click", (e) => {
   if (!e.target.closest(".trends-wrap")) closeTrends();
 });
 
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !els.trendsDropdown.classList.contains("hidden")) {
+    closeTrends();
+    els.trendsBtn.focus();
+  }
+});
+
 els.trendsDropdown.addEventListener("click", (e) => {
-  const btn = e.target.closest(".trends-item[data-keyword]");
-  if (!btn) return;
-  els.search.value = btn.dataset.keyword;
+  const item = e.target.closest(".trends-item[data-keyword]");
+  if (!item) return;
+  els.search.value = item.dataset.keyword;
   closeTrends();
   runSearch();
+});
+
+els.trendsDropdown.addEventListener("keydown", (e) => {
+  const item = e.target.closest(".trends-item[data-keyword]");
+  if (!item) return;
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    els.search.value = item.dataset.keyword;
+    closeTrends();
+    runSearch();
+  }
 });
 
 els.searchBtn.addEventListener("click", runSearch);

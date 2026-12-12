@@ -20,8 +20,10 @@
       <input id="search" type="search" placeholder="Search YouTube…"
              autocomplete="off" autofocus>
       <div class="trends-wrap">
-        <button id="trends-btn" type="button" aria-haspopup="listbox" aria-expanded="false">🔥 Trending</button>
-        <div id="trends-dropdown" class="trends-dropdown hidden" role="listbox" aria-label="Trending keywords"></div>
+        <button id="trends-btn" type="button" aria-haspopup="listbox"
+                aria-expanded="false" aria-controls="trends-dropdown">🔥 Trending</button>
+        <div id="trends-dropdown" class="trends-dropdown hidden" role="listbox"
+             aria-label="Trending keywords" tabindex="-1"></div>
       </div>
       <button id="search-btn">Search</button>
     </div>

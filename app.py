@@ -40,7 +40,7 @@ def make_handler():
             if parsed.path == "/api/description":
                 return self._api_description(parsed)
             if parsed.path == "/api/trends":
-                return self._api_trends()
+                return self._api_trends(parsed)
             return super().do_GET()
 
         def _api_youtube(self, parsed):
@@ -73,11 +73,12 @@ def make_handler():
                 return self._send_json({"error": f"description error: {exc}"}, status=502)
             return self._send_json({"description": description})
 
-        def _api_trends(self):
-            try:
-                trends = fetch_trends()
-            except Exception as exc:  # noqa: BLE001 — never drop the connection
-                return self._send_json({"error": f"trends error: {exc}"}, status=502)
+        def _api_trends(self, parsed):
+            qs = urllib.parse.parse_qs(parsed.query)
+            geo = (qs.get("geo") or ["US"])[0].strip() or "US"
+            # fetch_trends() never raises; it logs and returns [] on errors
+            # so the response shape stays {"trends": [...]} like /api/youtube.
+            trends = fetch_trends(geo=geo)
             return self._send_json({"trends": trends})
 
         def _send_json(self, payload, status=200):

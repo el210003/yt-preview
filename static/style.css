@@ -167,14 +167,20 @@ body {
   font-size: 0.92rem;
   color: var(--text);
   background: none;
-  border: none;
+  border: 1px solid transparent;
   border-radius: 8px;
   padding: 0.5rem 0.7rem;
   cursor: pointer;
   text-align: left;
+  outline: none;
 }
 
-.trends-item:hover { background: var(--accent-soft); filter: none; }
+.trends-item:hover,
+.trends-item:focus-visible { background: var(--accent-soft); filter: none; }
+
+.trends-item:focus-visible { border-color: var(--accent); }
+
+.trends-item[aria-selected="true"] { background: var(--accent-soft); }
 
 .trends-keyword {
   overflow: hidden;
