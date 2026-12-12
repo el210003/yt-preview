@@ -5,6 +5,8 @@ const $ = (id) => document.getElementById(id);
 const els = {
   search: $("search"),
   searchBtn: $("search-btn"),
+  trendsBtn: $("trends-btn"),
+  trendsDropdown: $("trends-dropdown"),
   sortBtns: [...document.querySelectorAll(".sort-btn")],
   status: $("status"),
   grid: $("grid"),
@@ -179,7 +181,59 @@ function setBadge(el, value) {
   el.classList.toggle("hidden", !value);
 }
 
+// ---------------------------------------------------------------- trends
+
+let trendsLoaded = false;
+
+async function toggleTrends() {
+  const isOpen = !els.trendsDropdown.classList.contains("hidden");
+  if (isOpen) return closeTrends();
+
+  els.trendsDropdown.classList.remove("hidden");
+  els.trendsBtn.setAttribute("aria-expanded", "true");
+  if (trendsLoaded) return;
+
+  els.trendsDropdown.innerHTML = `<div class="trends-msg">Loading trends…</div>`;
+  try {
+    const res = await fetch("/api/trends");
+    const data = await res.json();
+    if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+    const trends = data.trends || [];
+    trendsLoaded = true;
+    if (!trends.length) {
+      els.trendsDropdown.innerHTML = `<div class="trends-msg">No trending keywords right now.</div>`;
+      return;
+    }
+    els.trendsDropdown.innerHTML = trends.map((t) => `
+      <button class="trends-item" role="option" data-keyword="${escapeHTML(t.keyword)}">
+        <span class="trends-keyword">${escapeHTML(t.keyword)}</span>
+        ${t.traffic ? `<span class="trends-traffic">${escapeHTML(t.traffic)}</span>` : ""}
+      </button>`).join("");
+  } catch (err) {
+    els.trendsDropdown.innerHTML = `<div class="trends-msg">Failed to load trends: ${escapeHTML(err.message)}</div>`;
+  }
+}
+
+function closeTrends() {
+  els.trendsDropdown.classList.add("hidden");
+  els.trendsBtn.setAttribute("aria-expanded", "false");
+}
+
 // ---------------------------------------------------------------- events
+
+els.trendsBtn.addEventListener("click", toggleTrends);
+
+document.addEventListener("click", (e) => {
+  if (!e.target.closest(".trends-wrap")) closeTrends();
+});
+
+els.trendsDropdown.addEventListener("click", (e) => {
+  const btn = e.target.closest(".trends-item[data-keyword]");
+  if (!btn) return;
+  els.search.value = btn.dataset.keyword;
+  closeTrends();
+  runSearch();
+});
 
 els.searchBtn.addEventListener("click", runSearch);
 els.search.addEventListener("keydown", (e) => {

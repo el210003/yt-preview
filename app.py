@@ -19,6 +19,7 @@ import sys
 import urllib.parse
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
+from ytb.trends import fetch_trends
 from ytb.youtube_search import YouTubeSearchError, fetch_full_description, search_youtube
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -38,6 +39,8 @@ def make_handler():
                 return self._api_youtube(parsed)
             if parsed.path == "/api/description":
                 return self._api_description(parsed)
+            if parsed.path == "/api/trends":
+                return self._api_trends()
             return super().do_GET()
 
         def _api_youtube(self, parsed):
@@ -69,6 +72,13 @@ def make_handler():
             except Exception as exc:  # noqa: BLE001 — never drop the connection
                 return self._send_json({"error": f"description error: {exc}"}, status=502)
             return self._send_json({"description": description})
+
+        def _api_trends(self):
+            try:
+                trends = fetch_trends()
+            except Exception as exc:  # noqa: BLE001 — never drop the connection
+                return self._send_json({"error": f"trends error: {exc}"}, status=502)
+            return self._send_json({"trends": trends})
 
         def _send_json(self, payload, status=200):
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")

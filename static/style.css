@@ -122,6 +122,72 @@ body {
 
 .search-bar button:hover { filter: brightness(1.1); }
 
+/* trending dropdown */
+
+.trends-wrap { position: relative; flex: none; }
+
+.trends-wrap #trends-btn {
+  background: var(--surface2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  padding: 0.5rem 0.9rem;
+}
+
+.trends-wrap #trends-btn:hover { border-color: var(--accent); filter: none; }
+
+.trends-dropdown {
+  position: absolute;
+  top: calc(100% + 0.5rem);
+  right: 0;
+  z-index: 20;
+  width: min(320px, 80vw);
+  max-height: 320px;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+  padding: 0.35rem;
+  text-align: left;
+}
+
+.trends-msg {
+  padding: 0.7rem 0.8rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.trends-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  width: 100%;
+  font: inherit;
+  font-size: 0.92rem;
+  color: var(--text);
+  background: none;
+  border: none;
+  border-radius: 8px;
+  padding: 0.5rem 0.7rem;
+  cursor: pointer;
+  text-align: left;
+}
+
+.trends-item:hover { background: var(--accent-soft); filter: none; }
+
+.trends-keyword {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trends-traffic {
+  flex: none;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
 /* sort segmented control */
 
 .sort-row {
