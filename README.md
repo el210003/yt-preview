@@ -44,6 +44,7 @@ Then open **http://127.0.0.1:8000** in your browser, type a query and press **Se
 | Open video | "Open on YouTube ↗" button in the modal |
 | Copy URL | "Copy link" button |
 | Sort results | Relevance / Newest / Oldest segmented control |
+| Browse trending searches | "🔥 Trending" button, then pick a **Location** and a **Category** |
 
 Command-line options:
 
@@ -51,6 +52,48 @@ Command-line options:
 --port PORT      Port for the local web server (default: 8000)
 --host HOST      Bind address (default: 127.0.0.1)
 ```
+
+## Trending searches
+
+The **🔥 Trending** button opens a panel with two pickers:
+
+- **Location** — the country whose trends are shown (US, TW, HK, JP, GB, KR, DE, FR,
+  SG, AU, CA, IN, IT, ES, BR, MX). The choice is remembered in the browser.
+- **Category** — `All categories` or one of the 19 Google Trends categories. The
+  category ids are read from the Trends page itself (they are not stable over time)
+  and cached; a static table is only used as a fallback.
+
+Two upstream sources are used:
+
+- the public RSS feed `https://trends.google.com/trending/rss?geo=<geo>` for the
+  general list (it ignores the category parameter),
+- the trends page `https://trends.google.com/trending?geo=<geo>&category=<id>` for
+  per-category lists. Its data is an inline JSON payload
+  (`AF_initDataCallback({key: 'ds:0', …})`) which is parsed as JSON, never with a
+  regex over the raw HTML.
+
+If the category page cannot be read, the panel falls back to the general list and
+says so ("Category trends are unavailable …"). Upstream failures are reported as an
+error (HTTP 502) and are never cached as an empty list.
+
+Three failure modes are kept apart:
+
+- **502** — the upstream could not be read (network error, or a body that cannot be
+  parsed: a truncated response, a captive portal, an error page served with HTTP 200).
+  Google always publishes trends, so an unreadable body is never reported as
+  "no trends right now". A transport failure is remembered for 45 s so a burst of
+  requests does not hammer Google; an unreadable body is not remembered, because the
+  next request may well get a good one.
+- **503 + `Retry-After`** — the server is too busy to queue more upstream requests.
+  That is not an upstream failure: it is never cached (a busy moment must not turn
+  into a 45 s outage for that key) and it never degrades into the general list.
+- **200 with an empty list** — only when the feed was read successfully and really
+  has no items.
+
+`GET /api/trends` also accepts `?refresh=1`, which skips the server-side cache
+for that `(location, category)` key (the fresh value is written back). That is what
+the "↻ Refresh" button uses, so it really re-reads the upstream instead of
+returning the cached list for up to five minutes.
 
 ## Project structure
 
@@ -62,15 +105,17 @@ youtube-title-browser/
 ├── ytb/
 │   ├── __init__.py
 │   ├── youtube_search.py # Live YouTube search (scrapes public results page)
+│   ├── trends.py         # Google Trends: RSS feed + per-category page parser
 │   ├── model.py         # VideoItem dataclass (kept for Takeout loaders)
 │   ├── loaders.py       # Takeout parsers (optional, unused by the UI)
 │   └── search.py        # In-memory indexing & full-text search (optional)
 ├── static/
 │   ├── index.html       # Single-page UI: hero search + card grid + modal
 │   ├── style.css
-│   └── app.js           # Search, sorting, card rendering, preview modal
+│   └── app.js           # Search, sorting, card rendering, preview modal, trends
 └── tests/
-    └── test_loaders.py
+    ├── test_loaders.py
+    └── test_trends.py
 ```
 
 ## How the search works
@@ -88,6 +133,7 @@ approximate ages for sorting. Results are cached for 5 minutes per query.
 
 - [x] Live YouTube search (scraping, no API key)
 - [x] Modern card-grid UI with preview modal
+- [x] Trending searches per location and category
 - [ ] Fuzzy search / highlighting of matched terms
 - [ ] Saved collections & tags
 - [ ] YouTube Data API mode (optional, requires API key)

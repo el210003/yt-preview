@@ -19,6 +19,7 @@ import sys
 import urllib.parse
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
+from ytb.trends import TrendsBusy, TrendsError, get_trends
 from ytb.youtube_search import YouTubeSearchError, fetch_full_description, search_youtube
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -38,6 +39,8 @@ def make_handler():
                 return self._api_youtube(parsed)
             if parsed.path == "/api/description":
                 return self._api_description(parsed)
+            if parsed.path == "/api/trends":
+                return self._api_trends(parsed)
             return super().do_GET()
 
         def _api_youtube(self, parsed):
@@ -70,11 +73,38 @@ def make_handler():
                 return self._send_json({"error": f"description error: {exc}"}, status=502)
             return self._send_json({"description": description})
 
-        def _send_json(self, payload, status=200):
+        def _api_trends(self, parsed):
+            qs = urllib.parse.parse_qs(parsed.query)
+            geo = (qs.get("geo") or [""])[0]
+            category = (qs.get("category") or [""])[0]
+            refresh = (qs.get("refresh") or [""])[0].strip().lower() in ("1", "true", "yes", "on")
+            # get_trends() never raises for invalid input: an unknown
+            # location falls back to "US" and an unknown category to "All".
+            # It only raises when the upstream call itself failed, which is
+            # answered with 502 (like /api/youtube) so the UI can tell
+            # "no trends" from "Google is down". A busy server (we refused
+            # to queue more upstream requests) is 503 + Retry-After.
+            try:
+                payload = get_trends(geo=geo, category=category, refresh=refresh)
+            except TrendsBusy as exc:
+                return self._send_json(
+                    {"error": f"Trends server is busy, please retry in a moment: {exc}"},
+                    status=503,
+                    headers={"Retry-After": "5"},
+                )
+            except TrendsError as exc:
+                return self._send_json({"error": f"Trends unavailable: {exc}"}, status=502)
+            except Exception as exc:  # noqa: BLE001 — never drop the connection
+                return self._send_json({"error": f"Trends error: {exc}"}, status=502)
+            return self._send_json(payload)
+
+        def _send_json(self, payload, status=200, headers=None):
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
