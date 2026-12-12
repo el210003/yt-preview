@@ -95,6 +95,32 @@ for that `(location, category)` key (the fresh value is written back). That is w
 the "↻ Refresh" button uses, so it really re-reads the upstream instead of
 returning the cached list for up to five minutes.
 
+## Build stamp and stale clients
+
+The server hashes the served assets (`index.html`, `app.js`, `style.css`) into a
+short **build id** and
+
+- sends `Cache-Control: no-cache, must-revalidate` with every static file, so the
+  browser revalidates instead of running an old `app.js` against new markup,
+- references the assets as `app.js?v=<build id>` and `style.css?v=<build id>`, so
+  a new build is a new url and the old one is never reused,
+- answers `GET /api/version` with `{"build": "<build id>"}` (`Cache-Control:
+  no-store`).
+
+An unchanged file is still answered with `304 Not Modified`, so a reload does not
+re-download the whole asset set.
+
+The client reads its own build id from the `?v=` of its script url, asks the
+server for the current one and shows both in the corner of the page. When they
+differ it says so loud and clear:
+
+> ⚠ Client out of date (client build X, server build Y) — hard reload needed
+> (Ctrl+Shift+R).
+
+The client also survives a page whose markup does not match it: without the
+trends panel it falls back to the dropdown, and if the trends cannot be opened
+at all it says so in the status line instead of doing nothing.
+
 ## Project structure
 
 ```
@@ -115,6 +141,7 @@ youtube-title-browser/
 │   └── app.js           # Search, sorting, card rendering, preview modal, trends
 └── tests/
     ├── test_loaders.py
+    ├── test_static_assets.py
     └── test_trends.py
 ```
 

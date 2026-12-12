@@ -50,6 +50,72 @@ function setStatus(text, isError = false) {
   els.status.classList.toggle("error", isError);
 }
 
+// ---------------------------------------------------------------- build
+//
+// The server hashes the served assets into a short build id and references
+// the assets with "?v=<build id>". The client reads its own build id from
+// that url and compares it with the build the server reports at runtime,
+// so a stale client says so instead of failing silently (issue #3).
+
+function readClientBuild() {
+  const scripts = [...document.querySelectorAll("script[src]")];
+  const script = document.currentScript
+    || scripts.find((s) => /(^|\/)app\.js(\?|$)/.test(s.getAttribute("src") || ""))
+    || scripts[scripts.length - 1];
+  if (!script) return "";
+  try {
+    const url = new URL(script.src || script.getAttribute("src"), window.location.href);
+    return url.searchParams.get("v") || "";
+  } catch {
+    return "";
+  }
+}
+
+const CLIENT_BUILD = readClientBuild();
+
+async function fetchServerBuild() {
+  try {
+    const res = await fetch(`/api/version?ts=${Date.now()}`, { cache: "no-store" });
+    if (!res.ok) return "";
+    const data = await res.json().catch(() => ({}));
+    return String((data && data.build) || "");
+  } catch {
+    return "";
+  }
+}
+
+// The stamp is created by the script, so it also shows up on a page whose
+// markup is older than the script.
+function buildInfoElement() {
+  let el = document.getElementById("build-info");
+  if (!el) {
+    el = document.createElement("footer");
+    el.id = "build-info";
+    el.className = "build-info";
+    el.setAttribute("aria-live", "polite");
+    document.body.appendChild(el);
+  }
+  return el;
+}
+
+async function showBuildInfo() {
+  const el = buildInfoElement();
+  const server = await fetchServerBuild();
+  const client = CLIENT_BUILD;
+  el.classList.remove("build-info-warn");
+  if (!server) {
+    el.textContent = client ? `build ${client}` : "build unknown";
+    return;
+  }
+  if (client && client === server) {
+    el.textContent = `build ${server}`;
+    return;
+  }
+  el.classList.add("build-info-warn");
+  el.textContent = `\u26a0 Client out of date (client build ${client || "unknown"}, `
+    + `server build ${server}) \u2014 hard reload needed (Ctrl+Shift+R).`;
+}
+
 // ---------------------------------------------------------------- search
 
 async function runSearch() {
@@ -212,15 +278,18 @@ const trendsState = {
   requestId: 0,
 };
 
+// Every trends element is optional: the client has to survive a page whose
+// markup is older or newer than the script (issue #3).
 function currentGeo() {
-  return els.trendsGeo.value || DEFAULT_GEO;
+  return (els.trendsGeo && els.trendsGeo.value) || DEFAULT_GEO;
 }
 
 function currentCategory() {
-  return els.trendsCategory.value || DEFAULT_CATEGORY;
+  return (els.trendsCategory && els.trendsCategory.value) || DEFAULT_CATEGORY;
 }
 
 function currentCategoryId() {
+  if (!els.trendsCategory) return "";
   const opt = els.trendsCategory.options[els.trendsCategory.selectedIndex];
   return opt && opt.dataset.id ? opt.dataset.id : "";
 }
@@ -236,7 +305,7 @@ function trendsAreFresh() {
 // ------------------------------------------------------------ preferences
 
 function hasOption(select, value) {
-  if (typeof value !== "string" || !value) return false;
+  if (!select || typeof value !== "string" || !value) return false;
   return [...select.options].some((o) => o.value === value);
 }
 
@@ -275,11 +344,12 @@ function saveTrendsPrefs() {
 // ------------------------------------------------------------ rendering
 
 function geoLabel() {
-  const opt = els.trendsGeo.options[els.trendsGeo.selectedIndex];
+  const opt = els.trendsGeo ? els.trendsGeo.options[els.trendsGeo.selectedIndex] : null;
   return opt && opt.textContent ? opt.textContent : (trendsState.geo || DEFAULT_GEO);
 }
 
 function renderTrendsMeta() {
+  if (!els.trendsContext) return;
   const category = trendsState.category || DEFAULT_CATEGORY;
   const label = category === DEFAULT_CATEGORY ? "All categories" : category;
   els.trendsContext.textContent = `${label} · ${geoLabel()}`;
@@ -294,6 +364,8 @@ function safeHref(url) {
 
 function renderTrendsDropdown() {
   const dd = els.trendsDropdown;
+  if (!dd || !dd.isConnected) return;
+  dd.classList.remove("hidden");
   const state = trendsState;
   renderTrendsMeta();
 
@@ -342,6 +414,7 @@ function renderTrendsDropdown() {
 // selection. Unknown categories are added, known ones keep their place
 // and their id is refreshed.
 function applyServerCategories(categories) {
+  if (!els.trendsCategory) return;  // the picker is missing in older markup
   if (!Array.isArray(categories) || !categories.length) return;
   const current = currentCategory();
   const currentId = currentCategoryId();
@@ -439,24 +512,86 @@ async function loadTrends({ force = false, refresh = false } = {}) {
   renderTrendsDropdown();
 }
 
-function openTrends() {
-  els.trendsPanel.classList.remove("hidden");
-  els.trendsBtn.setAttribute("aria-expanded", "true");
-  if (!trendsAreFresh() && trendsState.status !== "loading") {
-    loadTrends();
+// The element that is shown and hidden. Markup from before the panel
+// existed hides the dropdown itself, so fall back to it: a client that runs
+// against a mismatched DOM must never die silently (issue #3).
+function trendsContainer() {
+  if (els.trendsPanel && els.trendsPanel.isConnected) return els.trendsPanel;
+  if (els.trendsDropdown && els.trendsDropdown.isConnected) return els.trendsDropdown;
+  return null;
+}
+
+function trendsAreOpen() {
+  const box = trendsContainer();
+  return !!box && !box.classList.contains("hidden");
+}
+
+// A broken trends feature has to say so - a silent failure is exactly what
+// made issue #3 so hard to diagnose.
+function showTrendsError(message) {
+  let shown = false;
+  try {
+    const box = trendsContainer();
+    if (box) box.classList.remove("hidden");
+  } catch {
+    // the trends area is optional
+  }
+  try {
+    if (els.status) {
+      setStatus(message, true);
+      shown = true;
+    }
+  } catch {
+    // the status line is optional
+  }
+  try {
+    if (els.trendsDropdown && els.trendsDropdown.isConnected) {
+      els.trendsDropdown.innerHTML =
+        `<div class="trends-msg trends-msg-error">${escapeHTML(message)}</div>`;
+      shown = true;
+    }
+  } catch {
+    // ignore
+  }
+  if (!shown) {
+    try {
+      console.error("[trends]", message);
+    } catch {
+      // ignore
+    }
   }
 }
 
+function openTrends() {
+  const box = trendsContainer();
+  if (!box || !els.trendsDropdown || !els.trendsDropdown.isConnected) {
+    showTrendsError(
+      "Trending is not available on this page version \u2014 please reload the page."
+    );
+    return false;
+  }
+  box.classList.remove("hidden");
+  // The dropdown is hidden in the markup - show it whenever the trends are
+  // on screen, also when the list was already loaded.
+  if (els.trendsDropdown) els.trendsDropdown.classList.remove("hidden");
+  if (els.trendsBtn) els.trendsBtn.setAttribute("aria-expanded", "true");
+  if (!trendsAreFresh() && trendsState.status !== "loading") {
+    loadTrends();
+  }
+  return true;
+}
+
 function closeTrends() {
-  if (els.trendsPanel.classList.contains("hidden")) return;
-  els.trendsPanel.classList.add("hidden");
-  els.trendsBtn.setAttribute("aria-expanded", "false");
+  const box = trendsContainer();
+  if (!box) return;
+  if (box.classList.contains("hidden")) return;
+  box.classList.add("hidden");
+  if (els.trendsBtn) els.trendsBtn.setAttribute("aria-expanded", "false");
   setActiveTrend(-1);
 }
 
 function toggleTrends() {
-  const isOpen = !els.trendsPanel.classList.contains("hidden");
-  if (isOpen) closeTrends(); else openTrends();
+  if (trendsAreOpen()) closeTrends(); else openTrends();
 }
 
 // ------------------------------------------------------------ listbox keys
@@ -465,6 +600,7 @@ function setActiveTrend(index) {
   const items = trendsState.items;
   trendsState.activeIndex = index;
   const dd = els.trendsDropdown;
+  if (!dd) return;
   dd.querySelectorAll(".trends-item").forEach((el) => {
     const active = Number(el.dataset.index) === index;
     el.setAttribute("aria-selected", active ? "true" : "false");
@@ -487,79 +623,94 @@ function selectTrend(keyword) {
 
 // ---------------------------------------------------------------- events
 
-els.trendsBtn.addEventListener("click", (e) => {
-  e.stopPropagation();
-  toggleTrends();
-});
+if (els.trendsBtn) {
+  els.trendsBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    try {
+      toggleTrends();
+    } catch (err) {
+      // A failing handler must not kill the button for good.
+      showTrendsError(`Trending failed: ${err && err.message ? err.message : err}`);
+    }
+  });
+}
 
 document.addEventListener("click", (e) => {
   if (!e.target.closest(".trends-wrap")) closeTrends();
 });
 
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !els.trendsPanel.classList.contains("hidden")) {
+  if (e.key === "Escape" && trendsAreOpen()) {
     closeTrends();
-    els.trendsBtn.focus();
+    if (els.trendsBtn) els.trendsBtn.focus();
   }
 });
 
 // A new location or category: refetch and drop any stale error state.
-els.trendsGeo.addEventListener("change", () => {
-  saveTrendsPrefs();
-  loadTrends({ force: true });
-});
+if (els.trendsGeo) {
+  els.trendsGeo.addEventListener("change", () => {
+    saveTrendsPrefs();
+    loadTrends({ force: true });
+  });
+}
 
-els.trendsCategory.addEventListener("change", () => {
-  saveTrendsPrefs();
-  loadTrends({ force: true });
-});
+if (els.trendsCategory) {
+  els.trendsCategory.addEventListener("change", () => {
+    saveTrendsPrefs();
+    loadTrends({ force: true });
+  });
+}
 
-els.trendsRefresh.addEventListener("click", (e) => {
-  e.stopPropagation();
-  // Skip the server cache as well, otherwise the button could return the
-  // very same list for up to five minutes.
-  loadTrends({ force: true, refresh: true });
-});
+if (els.trendsRefresh) {
+  els.trendsRefresh.addEventListener("click", (e) => {
+    e.stopPropagation();
+    // Skip the server cache as well, otherwise the button could return the
+    // very same list for up to five minutes.
+    loadTrends({ force: true, refresh: true });
+  });
+}
 
-els.trendsDropdown.addEventListener("click", (e) => {
-  const link = e.target.closest("a.trends-link");
-  if (link) {
-    e.stopPropagation();  // opening the article must not start a search
-    return;
-  }
-  const item = e.target.closest(".trends-item[data-keyword]");
-  if (!item) return;
-  selectTrend(item.dataset.keyword);
-});
+if (els.trendsDropdown) {
+  els.trendsDropdown.addEventListener("click", (e) => {
+    const link = e.target.closest("a.trends-link");
+    if (link) {
+      e.stopPropagation();  // opening the article must not start a search
+      return;
+    }
+    const item = e.target.closest(".trends-item[data-keyword]");
+    if (!item) return;
+    selectTrend(item.dataset.keyword);
+  });
 
-// Listbox keyboard support: arrow keys move the active option, Enter or
-// Space picks it, the active option is announced via aria-activedescendant.
-els.trendsDropdown.addEventListener("keydown", (e) => {
-  const items = trendsState.items;
-  if (!items.length) return;
-  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-    e.preventDefault();
-    const delta = e.key === "ArrowDown" ? 1 : -1;
-    const next = (trendsState.activeIndex + delta + items.length) % items.length;
-    setActiveTrend(next);
-    return;
-  }
-  if (e.key === "Home") {
-    e.preventDefault();
-    setActiveTrend(0);
-    return;
-  }
-  if (e.key === "End") {
-    e.preventDefault();
-    setActiveTrend(items.length - 1);
-    return;
-  }
-  if (e.key === "Enter" || e.key === " ") {
-    e.preventDefault();
-    const active = items[trendsState.activeIndex];
-    if (active) selectTrend(active.keyword);
-  }
-});
+  // Listbox keyboard support: arrow keys move the active option, Enter or
+  // Space picks it, the active option is announced via aria-activedescendant.
+  els.trendsDropdown.addEventListener("keydown", (e) => {
+    const items = trendsState.items;
+    if (!items.length) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const delta = e.key === "ArrowDown" ? 1 : -1;
+      const next = (trendsState.activeIndex + delta + items.length) % items.length;
+      setActiveTrend(next);
+      return;
+    }
+    if (e.key === "Home") {
+      e.preventDefault();
+      setActiveTrend(0);
+      return;
+    }
+    if (e.key === "End") {
+      e.preventDefault();
+      setActiveTrend(items.length - 1);
+      return;
+    }
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      const active = items[trendsState.activeIndex];
+      if (active) selectTrend(active.keyword);
+    }
+  });
+}
 
 els.searchBtn.addEventListener("click", runSearch);
 els.search.addEventListener("keydown", (e) => {
@@ -613,3 +764,6 @@ els.copy.addEventListener("click", async () => {
 
 // Remember the location/category the user picked last.
 loadTrendsPrefs();
+
+// Tell which build is running and warn about a stale client.
+showBuildInfo();

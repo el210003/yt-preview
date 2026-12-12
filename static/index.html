@@ -3,6 +3,10 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <!-- The server replaces the placeholder with the current build id. The
+       client does not rely on it: it reads its own build from the "?v=" of
+       the asset url and asks the server for the current one. -->
+  <meta name="app-build" content="__BUILD_ID__">
   <title>YouTube Title Browser</title>
   <link rel="stylesheet" href="style.css">
 </head>
@@ -76,7 +80,10 @@
             <button id="trends-refresh" type="button" class="trends-refresh"
                     title="Reload trends">↻ Refresh</button>
           </div>
-          <div id="trends-dropdown" class="trends-dropdown" role="listbox"
+          <!-- The dropdown starts hidden: a client from before the panel
+               existed shows the dropdown itself, and this way such a client
+               opens it with the first click instead of the second one. -->
+          <div id="trends-dropdown" class="trends-dropdown hidden" role="listbox"
                aria-label="Trending keywords" tabindex="0"></div>
         </div>
       </div>

@@ -11,12 +11,15 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime
+import hashlib
 import json
 import mimetypes
 import os
 import re
 import sys
 import urllib.parse
+from email.utils import parsedate_to_datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 from ytb.trends import TrendsBusy, TrendsError, get_trends
@@ -24,10 +27,64 @@ from ytb.youtube_search import YouTubeSearchError, fetch_full_description, searc
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
+# The files that make up a "build". Whenever one of them changes the build
+# id changes, so a browser can tell an old client from the current one.
+BUILD_ASSETS = ("index.html", "app.js", "style.css")
+
+# Placeholder in static/index.html - replaced with the build id on the way
+# out. It is only a diagnostic: the client compares the build id it reads
+# from its own script url with the one the server reports at runtime.
+BUILD_ID_PLACEHOLDER = "__BUILD_ID__"
+
+# Static files must never be served from a stale browser cache: an old
+# app.js running against new markup is what made the trending button look
+# dead (issue #3). "no-cache, must-revalidate" still allows a conditional
+# request, so an unchanged file is answered with 304 instead of its body.
+STATIC_CACHE_CONTROL = "no-cache, must-revalidate"
+
+_BUILD_ID = "dev"
+_BUILD_SIGNATURE = None
+
+
+def _asset_signature():
+    """(name, mtime, size) of every build asset - a cheap change detector."""
+    signature = []
+    for name in BUILD_ASSETS:
+        try:
+            stat = os.stat(os.path.join(STATIC_DIR, name))
+        except OSError:
+            signature.append((name, 0, -1))
+        else:
+            signature.append((name, stat.st_mtime_ns, stat.st_size))
+    return tuple(signature)
+
+
+def build_id():
+    """Short hash of the served assets.
+
+    It changes as soon as one of the assets changes, which is what makes
+    the client/server build comparison meaningful.
+    """
+    global _BUILD_ID, _BUILD_SIGNATURE
+    signature = _asset_signature()
+    if signature != _BUILD_SIGNATURE:
+        digest = hashlib.sha256()
+        for name in BUILD_ASSETS:
+            digest.update(name.encode("utf-8"))
+            try:
+                with open(os.path.join(STATIC_DIR, name), "rb") as fh:
+                    digest.update(fh.read())
+            except OSError:
+                pass
+        _BUILD_ID = digest.hexdigest()[:12]
+        _BUILD_SIGNATURE = signature
+    return _BUILD_ID
+
 
 def make_handler():
     class Handler(SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
+            self._cache_control = None
             super().__init__(*args, directory=STATIC_DIR, **kwargs)
 
         def log_message(self, fmt, *args):  # quieter logs
@@ -35,13 +92,44 @@ def make_handler():
 
         def do_GET(self):
             parsed = urllib.parse.urlparse(self.path)
-            if parsed.path == "/api/youtube":
-                return self._api_youtube(parsed)
-            if parsed.path == "/api/description":
-                return self._api_description(parsed)
-            if parsed.path == "/api/trends":
-                return self._api_trends(parsed)
+            path = parsed.path
+            if path.startswith("/api/"):
+                self._cache_control = None
+                if path == "/api/youtube":
+                    return self._api_youtube(parsed)
+                if path == "/api/description":
+                    return self._api_description(parsed)
+                if path == "/api/trends":
+                    return self._api_trends(parsed)
+                if path == "/api/version":
+                    return self._api_version(parsed)
+                return super().do_GET()
+            self._cache_control = STATIC_CACHE_CONTROL
+            if path in ("/", "/index.html"):
+                return self._send_index()
             return super().do_GET()
+
+        def do_HEAD(self):
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            if path == "/api/version":
+                self._cache_control = None
+                return self._api_version(parsed)
+            if path.startswith("/api/"):
+                self._cache_control = None
+                return super().do_HEAD()
+            self._cache_control = STATIC_CACHE_CONTROL
+            if path in ("/", "/index.html"):
+                return self._send_index(head_only=True)
+            return super().do_HEAD()
+
+        def end_headers(self):
+            # The cache policy is chosen per request: static files have to be
+            # revalidated (issue #3), the JSON API keeps its own behaviour.
+            policy = getattr(self, "_cache_control", None)
+            if policy:
+                self.send_header("Cache-Control", policy)
+            super().end_headers()
 
         def _api_youtube(self, parsed):
             qs = urllib.parse.parse_qs(parsed.query)
@@ -98,6 +186,14 @@ def make_handler():
                 return self._send_json({"error": f"Trends error: {exc}"}, status=502)
             return self._send_json(payload)
 
+        def _api_version(self, parsed):
+            # The client compares this with the build id it was loaded with.
+            # The answer must never come from a cache.
+            return self._send_json(
+                {"build": build_id()},
+                headers={"Cache-Control": "no-store"},
+            )
+
         def _send_json(self, payload, status=200, headers=None):
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
@@ -106,11 +202,72 @@ def make_handler():
             for name, value in (headers or {}).items():
                 self.send_header(name, value)
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != "HEAD":  # a HEAD reply carries no body
+                self.wfile.write(body)
 
         def guess_type(self, path):  # ensure .js/.css/.html types on Windows
             ctype, _ = mimetypes.guess_type(path)
             return ctype or "application/octet-stream"
+
+        # ------------------------------------------------------------ index
+
+        def _send_index(self, head_only=False):
+            """Serve the HTML with versioned asset urls and a build stamp.
+
+            The asset urls carry the build id, so a new build is a new url:
+            the browser can never run an old app.js against new markup.
+            """
+            path = os.path.join(STATIC_DIR, "index.html")
+            try:
+                with open(path, "rb") as fh:
+                    raw = fh.read()
+                mtime = os.stat(path).st_mtime
+            except OSError:
+                self.send_error(404, "File not found")
+                return
+
+            build = build_id()
+            text = raw.decode("utf-8")
+            text = text.replace('href="style.css"', 'href="style.css?v=%s"' % build)
+            text = text.replace('src="app.js"', 'src="app.js?v=%s"' % build)
+            text = text.replace(BUILD_ID_PLACEHOLDER, build)
+            body = text.encode("utf-8")
+
+            etag = '"%s"' % hashlib.sha256(body).hexdigest()[:20]
+            last_modified = self.date_time_string(mtime)
+            if self._is_not_modified(etag, mtime):
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Last-Modified", last_modified)
+                self.end_headers()
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("ETag", etag)
+            self.send_header("Last-Modified", last_modified)
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+
+        def _is_not_modified(self, etag, mtime):
+            """Conditional request handling (RFC 7232)."""
+            if_none_match = self.headers.get("If-None-Match")
+            if if_none_match:
+                tags = [tag.strip() for tag in if_none_match.split(",")]
+                return "*" in tags or etag in tags
+            if_modified_since = self.headers.get("If-Modified-Since")
+            if if_modified_since:
+                try:
+                    since = parsedate_to_datetime(if_modified_since)
+                except (TypeError, ValueError):
+                    return False
+                if since.tzinfo is None:
+                    since = since.replace(tzinfo=datetime.timezone.utc)
+                last = datetime.datetime.fromtimestamp(int(mtime), datetime.timezone.utc)
+                return last <= since
+            return False
 
     return Handler
 
@@ -123,6 +280,7 @@ def main(argv=None) -> int:
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler())
     print(f"YouTube Title Browser at http://{args.host}:{args.port}  (Ctrl+C to stop)")
+    print(f"build {build_id()}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
