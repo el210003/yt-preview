@@ -35,6 +35,14 @@ CAPTION_XML = (
     "</transcript>"
 )
 
+# The same transcript in the srv3 format: <p t=… d=…> instead of <text …>.
+SRV3_XML = (
+    '<?xml version="1.0" encoding="utf-8" ?><transcript>'
+    '<p t="1.36" d="1.68">hello &amp;#39;world&amp;#39;</p>'
+    '<p t="3.04" d="2.5">second<br/>cue</p>'
+    "</transcript>"
+)
+
 
 def track(lang, kind=None, name="Track"):
     entry = {
@@ -129,6 +137,16 @@ class TestCaptionXml(unittest.TestCase):
         self.assertEqual(parse_caption_xml("<transcript></transcript>"), [])
         self.assertEqual(parse_caption_xml(""), [])
 
+    def test_the_srv3_format_is_parsed(self):
+        # srv3 uses <p t=… d=…> instead of <text start=… dur=…>.
+        cues = parse_caption_xml(SRV3_XML)
+        self.assertEqual(len(cues), 2)
+        self.assertEqual(cues[0]["text"], "hello 'world'")
+        self.assertAlmostEqual(cues[0]["start"], 1.36)
+        self.assertAlmostEqual(cues[0]["duration"], 1.68)
+        # a line break inside a cue becomes a space
+        self.assertEqual(cues[1]["text"], "second cue")
+
     def test_garbage_gives_no_cues(self):
         self.assertEqual(parse_caption_xml("<html>not a transcript</html>"), [])
 
@@ -215,12 +233,43 @@ class TestPlayerResponse(unittest.TestCase):
             player_response(tracks=None, status="OK", details=False))
         self.assertEqual(verdict["kind"], "broken")
 
-    def test_a_login_required_response_is_broken(self):
+    def test_a_login_required_bot_check_is_not_the_videos_fault(self):
+        # A bot check says nothing about the video, so it stays "broken"
+        # and never "this video is not available".
         verdict = transcript._classify_player(
             player_response(tracks=None, status="LOGIN_REQUIRED",
                             reason="Sign in to confirm you're not a bot",
                             details=False))
         self.assertEqual(verdict["kind"], "broken")
+
+    def test_a_private_video_is_unavailable(self):
+        verdict = transcript._classify_player(
+            player_response(tracks=None, status="ERROR",
+                            reason="This video is private.", details=False))
+        self.assertEqual(verdict["kind"], "unavailable")
+
+    def test_an_unplayable_private_video_is_unavailable(self):
+        # YouTube answers private / age-restricted / members-only videos
+        # with UNPLAYABLE or LOGIN_REQUIRED, not only with ERROR.
+        for status in ("UNPLAYABLE", "LOGIN_REQUIRED"):
+            verdict = transcript._classify_player(
+                player_response(tracks=None, status=status,
+                                reason="This video is private.", details=False))
+            self.assertEqual(verdict["kind"], "unavailable", status)
+
+    def test_an_age_restricted_video_is_unavailable(self):
+        verdict = transcript._classify_player(
+            player_response(tracks=None, status="LOGIN_REQUIRED",
+                            reason="Sign in to confirm your age",
+                            details=False))
+        self.assertEqual(verdict["kind"], "unavailable")
+
+    def test_a_members_only_video_is_unavailable(self):
+        verdict = transcript._classify_player(
+            player_response(tracks=None, status="UNPLAYABLE",
+                            reason="Join this channel to get access to members-only "
+                                   "content", details=False))
+        self.assertEqual(verdict["kind"], "unavailable")
 
 
 class TranscriptTestBase(unittest.TestCase):
@@ -289,6 +338,53 @@ class TestFetchTranscript(TranscriptTestBase):
             transcript.fetch_transcript("rHux0gMZ3Eg")
         self.assertEqual(caught.exception.state, "video_unavailable")
 
+    def test_an_unplayable_private_video_is_its_own_state(self):
+        self.fake.player = lambda *a: player_response(
+            tracks=None, status="UNPLAYABLE", reason="This video is private.",
+            details=False)
+        with self.assertRaises(VideoUnavailable) as caught:
+            transcript.fetch_transcript("rHux0gMZ3Eg")
+        self.assertEqual(caught.exception.state, "video_unavailable")
+
+    def test_one_client_saying_unavailable_does_not_win(self):
+        # A retired client answers "this video is unavailable" for
+        # everything. When another client answers with a playable
+        # response, that response wins.
+        calls = {"n": 0}
+
+        def player(client_name, client_version):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return player_response(tracks=None, status="ERROR",
+                                       reason="This video is unavailable",
+                                       details=False)
+            return player_response([track("en", "asr")])
+
+        self.fake.player = player
+        result = transcript.fetch_transcript("rHux0gMZ3Eg")
+        self.assertIn("hello", result["text"])
+
+    def test_an_unavailable_client_contradicted_by_another_one_is_broken(self):
+        # The opposite case: one client says "unavailable", another one
+        # answers with a player response that says something else. The
+        # video is then not declared gone.
+        calls = {"n": 0}
+
+        def player(client_name, client_version):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return player_response(tracks=None, status="ERROR",
+                                       reason="This video is unavailable",
+                                       details=False)
+            return player_response(tracks=None, status="LOGIN_REQUIRED",
+                                   reason="Sign in to confirm you're not a bot",
+                                   details=False)
+
+        self.fake.player = player
+        with self.assertRaises(FetchBroken) as caught:
+            transcript.fetch_transcript("rHux0gMZ3Eg")
+        self.assertEqual(caught.exception.state, "fetch_broken")
+
     def test_a_network_error_is_its_own_state(self):
         self.fake.player_error = transcript.NetworkError("boom")
         with self.assertRaises(NetworkError) as caught:
@@ -300,10 +396,40 @@ class TestFetchTranscript(TranscriptTestBase):
         with self.assertRaises(FetchBroken):
             transcript.fetch_transcript("rHux0gMZ3Eg")
 
-    def test_an_empty_caption_track_is_no_transcript(self):
+    def test_an_empty_caption_body_is_a_broken_fetch_not_no_transcript(self):
+        # The video HAS a caption track, but the download carried no cue
+        # (the timedtext urls answer 200 with an empty body). That must
+        # never be reported as "this video has no transcript".
         self.fake.xml = "<transcript></transcript>"
-        with self.assertRaises(NoTranscript):
+        with self.assertRaises(FetchBroken) as caught:
             transcript.fetch_transcript("rHux0gMZ3Eg")
+        self.assertEqual(caught.exception.state, "fetch_broken")
+
+    def test_an_empty_caption_body_is_not_cached_as_a_result(self):
+        self.fake.xml = ""
+        with self.assertRaises(FetchBroken):
+            transcript.fetch_transcript("rHux0gMZ3Eg")
+
+    def test_a_failed_caption_download_is_a_broken_fetch(self):
+        self.fake.xml_error = transcript._HttpError(403, "forbidden")
+        with self.assertRaises(FetchBroken) as caught:
+            transcript.fetch_transcript("rHux0gMZ3Eg")
+        self.assertEqual(caught.exception.state, "fetch_broken")
+
+    def test_the_srv3_format_is_fetched_and_parsed(self):
+        self.fake.xml = SRV3_XML
+        result = transcript.fetch_transcript("rHux0gMZ3Eg")
+        self.assertIn("hello 'world'", result["text"])
+        self.assertIn("second cue", result["text"])
+
+    def test_the_format_parameter_is_stripped_in_any_shape(self):
+        for fmt in ("srv3", "SRV3", "srv1", "vtt", "json3"):
+            url = f"https://www.youtube.com/api/timedtext?v=abc&lang=en&fmt={fmt}"
+            self.assertNotIn("fmt=", transcript._caption_url(url), fmt)
+        # a format parameter in the middle of the url is dropped as well
+        url = "https://www.youtube.com/api/timedtext?v=abc&fmt=srv3&lang=en"
+        self.assertEqual(transcript._caption_url(url),
+                         "https://www.youtube.com/api/timedtext?v=abc&lang=en")
 
     def test_the_consent_page_is_answered_with_the_consent_cookie(self):
         self.fake.page = CONSENT_PAGE
@@ -315,6 +441,16 @@ class TestFetchTranscript(TranscriptTestBase):
     def test_an_invalid_video_id_is_rejected(self):
         with self.assertRaises(transcript.InvalidVideoId):
             transcript.fetch_transcript("not-an-id")
+
+    def test_an_over_deadline_request_is_a_timeout(self):
+        # The whole request has one budget: when it is over the request
+        # stops with a timeout state and not with a generic failure.
+        deadline = transcript.Deadline(0.0)
+        with self.assertRaises(transcript.DeadlineExceeded) as caught:
+            transcript.fetch_transcript("rHux0gMZ3Eg", deadline=deadline)
+        self.assertEqual(caught.exception.state, "timeout")
+        self.assertEqual(caught.exception.status, 504)
+        self.assertEqual(self.fake.get_calls, [])
 
     def test_the_srv3_format_is_dropped_from_the_caption_url(self):
         self.fake.player = lambda *a: player_response([{
@@ -335,6 +471,7 @@ class TestStates(unittest.TestCase):
             VideoUnavailable: ("video_unavailable", 404),
             FetchBroken: ("fetch_broken", 502),
             NetworkError: ("network_error", 502),
+            transcript.DeadlineExceeded: ("timeout", 504),
             transcript.InvalidVideoId: ("invalid_request", 400),
         }
         for error, (state, status) in expected.items():
@@ -344,8 +481,17 @@ class TestStates(unittest.TestCase):
 
     def test_the_states_are_all_different(self):
         states = {NoTranscript.state, VideoUnavailable.state, FetchBroken.state,
-                  NetworkError.state}
-        self.assertEqual(len(states), 4)
+                  NetworkError.state, transcript.DeadlineExceeded.state}
+        self.assertEqual(len(states), 5)
+
+    def test_the_user_message_is_the_class_message(self):
+        # The technical detail goes into the log, the user only sees the
+        # message of the state.
+        error = FetchBroken("the caption track carried no cue")
+        self.assertEqual(error.message,
+                         "The transcript fetch is currently broken - YouTube "
+                         "may have changed something.")
+        self.assertEqual(error.detail, "the caption track carried no cue")
 
 
 if __name__ == "__main__":

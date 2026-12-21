@@ -28,9 +28,16 @@ import re
 import socket
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 
-from ytb.transcript import FetchBroken, TranscriptError, fetch_transcript
+from ytb.transcript import (
+    Deadline,
+    FetchBroken,
+    TranscriptError,
+    fetch_transcript,
+    log_detail,
+)
 
 # The transcript is capped before it is sent to the model: a long tutorial
 # has ~10,700 words and does not fit into a sensible request. The user is
@@ -44,6 +51,14 @@ MAX_TOKENS = 4096
 TEMPERATURE = 0.2
 DEFAULT_TIMEOUT = 120
 TRANSCRIPT_TIMEOUT = 25
+
+# One overall budget for a whole request: the transcript fetch and the
+# provider call together. Without it a request could pin a server thread
+# for minutes (the transcript path alone makes up to five upstream calls).
+OVERALL_DEADLINE_SECONDS = 90
+# The transcript may not eat the whole budget: the provider call needs
+# what is left.
+TRANSCRIPT_BUDGET_SECONDS = 45
 
 ENV_BASE_URL = "YT_SUMMARY_BASE_URL"
 ENV_MODEL = "YT_SUMMARY_MODEL"
@@ -75,10 +90,13 @@ class SummarizerError(RuntimeError):
     message = "The summarizer failed."
     upstream_status = None
 
-    def __init__(self, message: str = ""):
-        super().__init__(message or self.message)
-        if message:
-            self.message = message
+    def __init__(self, detail: str = ""):
+        super().__init__(detail or self.message)
+        # The technical detail belongs into the log, not into the answer:
+        # the browser only ever sees the message of the state.
+        self.detail = detail
+        if detail:
+            log_detail(f"{self.state}: {detail}")
 
     def payload(self) -> dict:
         body = {"state": self.state, "message": self.message}
@@ -92,6 +110,13 @@ class NotConfigured(SummarizerError):
     status = 503
     message = "The summarizer is not configured."
 
+    def __init__(self, user_message: str = "", detail: str = ""):
+        super().__init__(detail)
+        if user_message:
+            # A curated message ("No summarizer API key configured."), not
+            # a raw error.
+            self.message = user_message
+
 
 class LLMTimeout(SummarizerError):
     state = "llm_timeout"
@@ -99,14 +124,26 @@ class LLMTimeout(SummarizerError):
     message = "The summarizer timed out. Try again."
 
 
+class SummaryTimeout(SummarizerError):
+    """The overall deadline of the request was over."""
+
+    state = "timeout"
+    status = 504
+    message = "The request took too long. Try again."
+
+
 class LLMUpstreamError(SummarizerError):
     state = "llm_upstream_error"
     status = 502
     message = "The summarizer provider returned an error."
 
-    def __init__(self, message: str = "", upstream_status: int | None = None):
-        super().__init__(message)
+    def __init__(self, detail: str = "", upstream_status: int | None = None):
+        super().__init__(detail)
         self.upstream_status = upstream_status
+        if upstream_status is not None:
+            # The upstream status is a fact, not a secret: the key only
+            # ever travels in the request header, never in the body.
+            self.message = f"The summarizer provider returned {upstream_status}."
 
 
 class LLMEmpty(SummarizerError):
@@ -205,7 +242,7 @@ def _not_configured(config: dict) -> NotConfigured:
     else:
         names = ", ".join(missing)
         message = f"The summarizer is not configured (missing: {names})."
-    return NotConfigured(message)
+    return NotConfigured(message, detail=f"missing: {', '.join(missing)}")
 
 
 # --------------------------------------------------------------------- http
@@ -250,18 +287,36 @@ def _safe_body(exc: urllib.error.HTTPError) -> str:
 # ---------------------------------------------------------------- the model
 
 
+def normalize_base_url(base_url: str) -> str:
+    """The base url, normalized.
+
+    A base url **without** a path (``https://api.example.com``) gets the
+    usual ``/v1`` appended, because every OpenAI-compatible endpoint lives
+    under it. A base url **with** a path is used exactly as it was given
+    (``http://host:8888/v1``, ``https://host/openai/v1``), so a provider
+    with a different layout keeps working.
+    """
+    base = (base_url or "").strip().rstrip("/")
+    if not base:
+        return base
+    parsed = urllib.parse.urlparse(base)
+    if not parsed.path:
+        base = base + "/v1"
+    return base
+
+
 def chat_url(base_url: str) -> str:
     """The chat completions url of a configured base url.
 
-    The base url may be given with or without a trailing ``/v1`` - a
-    trailing slash is dropped and ``/chat/completions`` is appended.
+    The base url may be given with or without a ``/v1`` prefix: see
+    ``normalize_base_url`` for the exact rule.
     """
-    return (base_url or "").strip().rstrip("/") + "/chat/completions"
+    return normalize_base_url(base_url) + "/chat/completions"
 
 
 def provider_name(base_url: str) -> str:
     """The base url, normalized, as it is reported to the user."""
-    return (base_url or "").strip().rstrip("/")
+    return normalize_base_url(base_url)
 
 
 SYSTEM_PROMPT = (
@@ -325,6 +380,8 @@ def parse_reply(content: str) -> tuple[list, str, bool]:
     """
     text = _strip_think(content or "").strip()
     if not text:
+        # The class message ("The summarizer returned an empty answer.")
+        # is what the user sees; the detail goes into the log.
         raise LLMEmpty("the model returned no content")
 
     candidate = _strip_fence(text)
@@ -361,7 +418,8 @@ def parse_reply(content: str) -> tuple[list, str, bool]:
 
 def summarize_transcript(text: str, title: str = "",
                          config: dict | None = None,
-                         timeout: float = DEFAULT_TIMEOUT) -> dict:
+                         timeout: float = DEFAULT_TIMEOUT,
+                         deadline: Deadline | None = None) -> dict:
     """Ask the configured provider for a summary of *text*.
 
     Returns ``{"key_points", "abstract", "provider", "model",
@@ -372,6 +430,9 @@ def summarize_transcript(text: str, title: str = "",
     if missing:
         raise _not_configured(config)
 
+    if deadline is not None and deadline.expired():
+        raise SummaryTimeout(f"the deadline of {deadline.seconds:g}s is over")
+
     capped, truncated = cap_transcript(text)
     payload = {
         "model": config["model"],
@@ -380,10 +441,11 @@ def summarize_transcript(text: str, title: str = "",
         "temperature": TEMPERATURE,
     }
     headers = {"Authorization": "Bearer " + config["api_key"]}
+    call_timeout = timeout if deadline is None else deadline.slice(timeout)
 
     try:
         raw = _http_post_json(chat_url(config["base_url"]), payload, headers,
-                               timeout)
+                               call_timeout)
     except _UpstreamTimeout as exc:
         raise LLMTimeout(f"the summarizer timed out: {exc}") from exc
     except _UpstreamUnreachable as exc:
@@ -392,7 +454,7 @@ def summarize_transcript(text: str, title: str = "",
         # The upstream status is reported, never the key: the key only
         # ever travels in the request header.
         raise LLMUpstreamError(
-            f"the summarizer provider returned {exc.status}",
+            f"the summarizer provider returned HTTP {exc.status}",
             upstream_status=exc.status,
         ) from exc
 
@@ -438,19 +500,30 @@ def clear_cache() -> None:
         _CACHE.clear()
 
 
-def _cache_get(video_id: str) -> dict | None:
+def _cache_key(video_id: str, provider: str, model: str) -> tuple:
+    """The cache key of a summary.
+
+    The provider and the model are part of it: a summary that provider A
+    produced must not be served after the configuration was switched to
+    provider B - the user would get the old summary under the new name.
+    """
+    return (video_id, provider, model)
+
+
+def _cache_get(video_id: str, provider: str, model: str) -> dict | None:
     with _CACHE_LOCK:
-        return _CACHE.get(video_id)
+        return _CACHE.get(_cache_key(video_id, provider, model))
 
 
-def _cache_put(video_id: str, payload: dict) -> None:
+def _cache_put(video_id: str, provider: str, model: str, payload: dict) -> None:
+    key = _cache_key(video_id, provider, model)
     with _CACHE_LOCK:
         if len(_CACHE) >= MAX_CACHE_ENTRIES:
             # Simple FIFO eviction: the cache is a convenience, not a
             # database.
-            for key in list(_CACHE)[:len(_CACHE) - MAX_CACHE_ENTRIES + 1]:
-                _CACHE.pop(key, None)
-        _CACHE[video_id] = payload
+            for old in list(_CACHE)[:len(_CACHE) - MAX_CACHE_ENTRIES + 1]:
+                _CACHE.pop(old, None)
+        _CACHE[key] = payload
 
 
 # ------------------------------------------------------------------- entry
@@ -464,12 +537,29 @@ def get_summary(video_id: str, timeout: float = DEFAULT_TIMEOUT,
     again as if it were a result.
     """
     video_id = (video_id or "").strip()
-    cached = _cache_get(video_id)
+    config = load_config() if config is None else config
+
+    # Fail fast: without a configuration nothing can succeed, so not even
+    # the transcript is fetched (the app must not talk to YouTube for a
+    # request that cannot work).
+    if missing_parts(config):
+        raise _not_configured(config)
+
+    provider = provider_name(config["base_url"])
+    model = config["model"]
+
+    cached = _cache_get(video_id, provider, model)
     if cached is not None:
         return dict(cached, cached=True)
 
+    # One budget for the whole request: the transcript fetch and the
+    # provider call together.
+    deadline = Deadline(OVERALL_DEADLINE_SECONDS)
+    transcript_deadline = deadline.child(TRANSCRIPT_BUDGET_SECONDS)
+
     try:
-        transcript = fetch_transcript(video_id, timeout=TRANSCRIPT_TIMEOUT)
+        transcript = fetch_transcript(video_id, timeout=TRANSCRIPT_TIMEOUT,
+                                       deadline=transcript_deadline)
     except TranscriptError:
         raise
     except Exception as exc:  # noqa: BLE001 - never leak a stack trace
@@ -478,7 +568,7 @@ def get_summary(video_id: str, timeout: float = DEFAULT_TIMEOUT,
     try:
         summary = summarize_transcript(
             transcript["text"], transcript.get("title") or "", config=config,
-            timeout=timeout,
+            timeout=timeout, deadline=deadline,
         )
     except SummarizerError:
         raise
@@ -501,5 +591,5 @@ def get_summary(video_id: str, timeout: float = DEFAULT_TIMEOUT,
     if summary.get("structuredParseFailed"):
         payload["structuredParseFailed"] = True
 
-    _cache_put(video_id, payload)
+    _cache_put(video_id, provider, model, payload)
     return dict(payload)

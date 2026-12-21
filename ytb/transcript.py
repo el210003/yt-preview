@@ -37,7 +37,11 @@ state                meaning
 ``fetch_broken``     every known-good client failed — YouTube changed
                      something
 ``network_error``    YouTube could not be reached at all
+``timeout``          the overall deadline of the request was over
 ===================  =========================================================
+
+The technical detail of a failure (an HTTP status, a parser message) goes
+into the log; the user only ever sees the message of the state.
 """
 
 from __future__ import annotations
@@ -46,6 +50,8 @@ import html
 import json
 import re
 import socket
+import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -74,15 +80,33 @@ DESKTOP_UA = (
 
 _API_KEY_RE = re.compile(r'"INNERTUBE_API_KEY":\s*"([a-zA-Z0-9_-]+)"')
 _CUE_RE = re.compile(r"<text\b([^>]*)>(.*?)</text>", re.S)
+# The srv3 format uses <p t="1.36" d="1.68"> instead of <text start=… dur=…>.
+_SRV3_CUE_RE = re.compile(r"<p\b([^>]*)>(.*?)</p>", re.S)
+_BR_RE = re.compile(r"<br\s*/?>", re.I)
 _ATTR_RE = re.compile(r'([a-zA-Z_]+)\s*=\s*"([^"]*)"')
 _CONSENT_VALUE_RE = re.compile(r'name="v"\s+value="([^"]*)"')
 
 # The caption text is entity-encoded twice ("&amp;#39;"), so it needs two
 # rounds of unescaping - one round leaves "&amp;#39;" behind.
 _UNAVAILABLE_RE = re.compile(
-    r"unavailable|not available|no longer available|private|removed|terminated",
+    r"unavailable|not available|no longer available|private|removed|terminated"
+    r"|members[- ]only|join this channel|age[- ]restricted|confirm your age",
     re.I,
 )
+
+# The playability statuses that mean "this video cannot be watched".
+# YouTube answers private, age-restricted and members-only videos with
+# UNPLAYABLE or LOGIN_REQUIRED, not only with ERROR.
+_UNPLAYABLE_STATUSES = ("ERROR", "UNPLAYABLE", "LOGIN_REQUIRED")
+
+
+def log_detail(message: str) -> None:
+    """Write a technical detail to the log (stderr).
+
+    The detail never reaches the browser: the API answers with the
+    message of the state, not with an exception or an upstream body.
+    """
+    print(f"[yt-preview] {message}", file=sys.stderr)
 
 
 class TranscriptError(RuntimeError):
@@ -98,6 +122,13 @@ class TranscriptError(RuntimeError):
     status = 502
     message = ("The transcript fetch is currently broken - YouTube may have "
                "changed something.")
+
+    def __init__(self, detail: str = ""):
+        super().__init__(detail or self.message)
+        # The technical detail belongs into the log, not into the answer.
+        self.detail = detail
+        if detail:
+            log_detail(f"{self.state}: {detail}")
 
 
 class NoTranscript(TranscriptError):
@@ -125,10 +156,61 @@ class NetworkError(TranscriptError):
     message = "Could not reach YouTube."
 
 
+class DeadlineExceeded(TranscriptError):
+    state = "timeout"
+    status = 504
+    message = "The request took too long. Try again."
+
+
 class InvalidVideoId(TranscriptError):
     state = "invalid_request"
     status = 400
     message = "missing or invalid video id"
+
+
+class Deadline:
+    """A budget for one whole request.
+
+    The transcript path makes several upstream calls and the summarizer
+    makes another one. Without a common budget a single request could pin
+    a server thread for minutes, so every call is bounded by what is left
+    of the deadline. A child deadline never outlives its parent.
+    """
+
+    def __init__(self, seconds: float, parent: "Deadline | None" = None):
+        self.seconds = float(seconds)
+        self.parent = parent
+        end = time.monotonic() + self.seconds
+        if parent is not None:
+            end = min(end, parent.end)
+        self.end = end
+
+    def remaining(self) -> float:
+        return max(0.0, self.end - time.monotonic())
+
+    def expired(self) -> bool:
+        return self.remaining() <= 0.0
+
+    def slice(self, limit: float) -> float:
+        """The timeout of the next call: the smaller of *limit* and the rest."""
+        return max(0.5, min(float(limit), self.remaining()))
+
+    def child(self, seconds: float) -> "Deadline":
+        """A deadline for one phase of the request."""
+        return Deadline(seconds, parent=self)
+
+
+def _check_deadline(deadline: Deadline | None) -> None:
+    """Stop the request when the budget is over."""
+    if deadline is not None and deadline.expired():
+        raise DeadlineExceeded(f"the deadline of {deadline.seconds:g}s is over")
+
+
+def _call_timeout(limit: float, deadline: Deadline | None) -> float:
+    """The timeout of the next call: the smaller of *limit* and the rest."""
+    if deadline is None:
+        return limit
+    return deadline.slice(limit)
 
 
 class _HttpError(Exception):
@@ -199,7 +281,8 @@ def _consent_value(page: str) -> str:
     return match.group(1) if match else "cb"
 
 
-def _fetch_watch_page(video_id: str, timeout: float = DEFAULT_TIMEOUT) -> str:
+def _fetch_watch_page(video_id: str, timeout: float = DEFAULT_TIMEOUT,
+                      deadline: Deadline | None = None) -> str:
     """The watch page, with the EU consent cookie handled.
 
     Without the cookie the EU answers with the consent form instead of the
@@ -207,11 +290,13 @@ def _fetch_watch_page(video_id: str, timeout: float = DEFAULT_TIMEOUT) -> str:
     """
     headers = {"User-Agent": DESKTOP_UA, "Accept-Language": "en-US,en;q=0.9"}
     url = WATCH_URL.format(video_id=video_id)
-    page = _http_get(url, headers, timeout)
+    _check_deadline(deadline)
+    page = _http_get(url, headers, _call_timeout(timeout, deadline))
     if _needs_consent(page):
         headers = dict(headers)
         headers["Cookie"] = "CONSENT=YES+" + _consent_value(page)
-        page = _http_get(url, headers, timeout)
+        _check_deadline(deadline)
+        page = _http_get(url, headers, _call_timeout(timeout, deadline))
     return page
 
 
@@ -261,34 +346,45 @@ def _classify_player(player: dict) -> dict:
         # transcript (verified on a video with captions disabled).
         return {"kind": "no_transcript", "reason": "playable video without caption tracks"}
 
-    if status == "ERROR":
+    if status in _UNPLAYABLE_STATUSES:
         if _UNAVAILABLE_RE.search(reason):
+            # "This video is unavailable", "This video is private",
+            # "Sign in to confirm your age", … - the video itself cannot
+            # be watched, which is not a broken fetch.
             return {"kind": "unavailable", "reason": reason}
-        return {"kind": "broken", "reason": reason or "player error"}
+        return {"kind": "broken", "reason": reason or status or "player error"}
 
     return {"kind": "broken",
             "reason": reason or status or "unknown player status"}
 
 
 def _find_caption_tracks(api_key: str, video_id: str,
-                         timeout: float = DEFAULT_TIMEOUT) -> dict:
+                         timeout: float = DEFAULT_TIMEOUT,
+                         deadline: Deadline | None = None) -> dict:
     """Ask the innertube player endpoint until one client answers.
 
     Every known-good client is tried in turn. A client that fails (HTTP
     error, malformed body, unusable player response) is remembered, the
     next one is tried. "Every client failed" is the *fetch broken* state -
     it is never reported as "this video has no transcript".
+
+    "The video is gone" is only believed when **no** client contradicted
+    it: a single retired client that answers "this video is unavailable"
+    for everything must not make every video look unavailable.
     """
     url = PLAYER_URL.format(api_key=api_key)
     headers = {"User-Agent": "python-requests/2.32.3"}
     reasons: list[str] = []
     saw_unavailable = False
+    saw_contradiction = False
     saw_network_error = False
 
     for client_name, client_version in KNOWN_CLIENTS:
+        _check_deadline(deadline)
         payload = _player_payload(video_id, client_name, client_version)
         try:
-            raw = _http_post_json(url, payload, headers, timeout)
+            raw = _http_post_json(url, payload, headers,
+                                   _call_timeout(timeout, deadline))
         except _HttpError as exc:
             reasons.append(f"{client_name} {client_version}: HTTP {exc.status}")
             continue
@@ -309,18 +405,22 @@ def _find_caption_tracks(api_key: str, video_id: str,
         verdict = _classify_player(player)
         kind = verdict["kind"]
         if kind in ("ok", "no_transcript"):
+            # A playable answer contradicts "the video is gone".
             return verdict
         if kind == "unavailable":
             # Do not stop here: a retired client answers "this video is
-            # unavailable" as well. Only when every client agrees is the
-            # video really gone.
+            # unavailable" as well. Only when no client contradicts it is
+            # the video really gone.
             saw_unavailable = True
             reasons.append(f"{client_name} {client_version}: {verdict['reason']}")
             continue
+        # The client answered with a player response that says something
+        # else - that contradicts "the video is gone".
+        saw_contradiction = True
         reasons.append(f"{client_name} {client_version}: {verdict.get('reason') or kind}")
 
     detail = "; ".join(reasons)
-    if saw_unavailable and not saw_network_error:
+    if saw_unavailable and not saw_contradiction and not saw_network_error:
         raise VideoUnavailable(detail or "the video is unavailable")
     if saw_network_error and not saw_unavailable:
         raise NetworkError(detail)
@@ -439,19 +539,30 @@ def track_language(track: dict) -> dict:
 def parse_caption_xml(xml_text: str) -> list[dict]:
     """Parse the caption XML into a list of cues.
 
-    The text is entity-encoded twice, so it is unescaped twice; a line
-    break inside a cue becomes a space.
+    Two formats are understood: the plain ``<text start=… dur=…>`` one
+    and the ``srv3`` ``<p t=… d=…>`` one. The text is entity-encoded
+    twice, so it is unescaped twice; a line break inside a cue becomes a
+    space.
     """
+    body = xml_text or ""
+    if _SRV3_CUE_RE.search(body):
+        matches = _SRV3_CUE_RE.findall(body)
+        start_key, dur_key = "t", "d"
+    else:
+        matches = _CUE_RE.findall(body)
+        start_key, dur_key = "start", "dur"
+
     cues: list[dict] = []
-    for attrs, raw in _CUE_RE.findall(xml_text or ""):
-        text = html.unescape(html.unescape(raw))
+    for attrs, raw in matches:
+        text = _BR_RE.sub(" ", raw)
+        text = html.unescape(html.unescape(text))
         text = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
         text = text.replace("\\n", " ")
         text = re.sub(r"\s+", " ", text).strip()
         numbers = dict(_ATTR_RE.findall(attrs or ""))
         cues.append({
-            "start": _as_float(numbers.get("start")),
-            "duration": _as_float(numbers.get("dur")),
+            "start": _as_float(numbers.get(start_key)),
+            "duration": _as_float(numbers.get(dur_key)),
             "text": text,
         })
     return cues
@@ -465,14 +576,21 @@ def _as_float(value) -> float | None:
 
 
 def _caption_url(base_url: str) -> str:
-    """The plain XML caption url (the srv3 variant is dropped)."""
-    return re.sub(r"&fmt=[a-z0-9]+", "", base_url or "")
+    """The plain XML caption url (the format parameter is dropped).
+
+    The format parameter is removed whatever its case and whatever the
+    format is (``&fmt=srv3``, ``&fmt=SRV3``, ``&fmt=srv1``, ``&fmt=vtt``,
+    ``&fmt=json3``): the parser understands the XML formats, and asking
+    for another format only produces a body that cannot be read.
+    """
+    return re.sub(r"&fmt=[^&]*", "", base_url or "", flags=re.I)
 
 
 # ------------------------------------------------------------------- fetch
 
 
-def fetch_transcript(video_id: str, timeout: float = DEFAULT_TIMEOUT) -> dict:
+def fetch_transcript(video_id: str, timeout: float = DEFAULT_TIMEOUT,
+                      deadline: Deadline | None = None) -> dict:
     """Fetch the transcript of *video_id*.
 
     Returns ``{"text", "words", "title", "language"}`` or raises a
@@ -482,9 +600,10 @@ def fetch_transcript(video_id: str, timeout: float = DEFAULT_TIMEOUT) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
         raise InvalidVideoId(f"invalid video id: {video_id!r}")
 
-    page = _fetch_watch_page(video_id, timeout)
+    _check_deadline(deadline)
+    page = _fetch_watch_page(video_id, timeout, deadline)
     api_key = _extract_api_key(page)
-    verdict = _find_caption_tracks(api_key, video_id, timeout)
+    verdict = _find_caption_tracks(api_key, video_id, timeout, deadline)
 
     if verdict["kind"] == "no_transcript":
         raise NoTranscript("the video is playable but has no caption track")
@@ -497,15 +616,22 @@ def fetch_transcript(video_id: str, timeout: float = DEFAULT_TIMEOUT) -> dict:
     base_url = track.get("baseUrl") or ""
     if not base_url:
         raise FetchBroken("the caption track has no url")
-    xml_text = _http_get(_caption_url(base_url),
-                          {"User-Agent": "python-requests/2.32.3"}, timeout)
+    _check_deadline(deadline)
+    try:
+        xml_text = _http_get(_caption_url(base_url),
+                              {"User-Agent": "python-requests/2.32.3"},
+                              _call_timeout(timeout, deadline))
+    except _HttpError as exc:
+        raise FetchBroken(
+            f"the caption download failed with HTTP {exc.status}") from exc
 
     cues = parse_caption_xml(xml_text)
     text = " ".join(cue["text"] for cue in cues if cue["text"]).strip()
     if not text:
-        # The track exists but carries no text: there is nothing to
-        # summarize, which is "no transcript" and not a broken fetch.
-        raise NoTranscript("the caption track is empty")
+        # The video HAS a caption track, but the download carried no cue.
+        # The timedtext urls answer 200 with an empty body, so this is a
+        # broken fetch - it is never "this video has no transcript".
+        raise FetchBroken("the caption track was downloaded but carried no cue")
 
     return {
         "text": text,

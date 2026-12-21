@@ -165,11 +165,22 @@ class TestRequestShape(SummarizerTestBase):
         self.assertEqual(self.fake.last["url"],
                          "https://api.example.invalid/v1/chat/completions")
 
-    def test_a_base_url_without_the_version_is_kept(self):
+    def test_a_base_url_without_a_path_gets_the_version(self):
+        # A base url without a path gets the usual /v1 appended.
         summarizer.summarize_transcript("text", config=self.config(
             base_url="https://api.example.invalid"))
         self.assertEqual(self.fake.last["url"],
-                         "https://api.example.invalid/chat/completions")
+                         "https://api.example.invalid/v1/chat/completions")
+
+    def test_a_base_url_with_a_path_is_used_as_it_is(self):
+        summarizer.summarize_transcript("text", config=self.config(
+            base_url="http://host:8888/v1"))
+        self.assertEqual(self.fake.last["url"],
+                         "http://host:8888/v1/chat/completions")
+        summarizer.summarize_transcript("text", config=self.config(
+            base_url="https://host/openai/v1"))
+        self.assertEqual(self.fake.last["url"],
+                         "https://host/openai/v1/chat/completions")
 
 
 class TestResponses(SummarizerTestBase):
@@ -262,6 +273,34 @@ class TestResponses(SummarizerTestBase):
         self.assertEqual(caught.exception.status, 503)
         self.assertIn("API key", caught.exception.message)
 
+    def test_the_user_sees_the_class_message_not_the_detail(self):
+        # The technical detail goes into the log, the browser only sees
+        # the message of the state.
+        self.fake.error = summarizer._HttpError(403, "forbidden body")
+        with self.assertRaises(LLMUpstreamError) as caught:
+            summarizer.summarize_transcript("text", config=self.config())
+        payload = caught.exception.payload()
+        self.assertEqual(payload["message"],
+                         "The summarizer provider returned 403.")
+        self.assertNotIn("forbidden", payload["message"])
+        self.assertNotIn("forbidden", json.dumps(payload))
+        # the detail is kept for the log
+        self.assertIn("403", caught.exception.detail)
+
+    def test_the_empty_answer_message_is_the_class_message(self):
+        self.fake.body = chat_envelope("")
+        with self.assertRaises(LLMEmpty) as caught:
+            summarizer.summarize_transcript("text", config=self.config())
+        self.assertEqual(caught.exception.payload()["message"],
+                         "The summarizer returned an empty answer.")
+
+    def test_the_bad_response_message_is_the_class_message(self):
+        self.fake.body = chat_envelope(json.dumps({"something": "else"}))
+        with self.assertRaises(LLMBadResponse) as caught:
+            summarizer.summarize_transcript("text", config=self.config())
+        self.assertEqual(caught.exception.payload()["message"],
+                         "The summarizer returned an unexpected answer.")
+
     def test_a_missing_base_url_is_its_own_state(self):
         config = self.config()
         config.pop("base_url")
@@ -304,6 +343,28 @@ class TestTruncation(SummarizerTestBase):
         self.assertLessEqual(len(capped), summarizer.MAX_TRANSCRIPT_CHARS)
 
 
+class TestDeadline(SummarizerTestBase):
+    def test_an_over_deadline_request_is_a_timeout(self):
+        deadline = summarizer.Deadline(0.0)
+        with self.assertRaises(summarizer.SummaryTimeout) as caught:
+            summarizer.summarize_transcript("text", config=self.config(),
+                                            deadline=deadline)
+        self.assertEqual(caught.exception.state, "timeout")
+        self.assertEqual(caught.exception.status, 504)
+        self.assertEqual(self.fake.calls, [])  # nothing was requested
+
+    def test_the_deadline_bounds_the_call_timeout(self):
+        deadline = summarizer.Deadline(5.0)
+        summarizer.summarize_transcript("text", config=self.config(),
+                                        deadline=deadline)
+        self.assertLessEqual(self.fake.last["timeout"], 5.0)
+
+    def test_a_child_deadline_never_outlives_its_parent(self):
+        parent = summarizer.Deadline(1.0)
+        child = parent.child(600.0)
+        self.assertLessEqual(child.end, parent.end)
+
+
 class TestCache(SummarizerTestBase):
     def test_a_success_is_cached(self):
         transcript = {"text": "hello world", "words": 2, "title": "T",
@@ -342,6 +403,60 @@ class TestCache(SummarizerTestBase):
         self.assertEqual(payload["state"], "ok")
         self.assertEqual(payload["videoId"], VIDEO_ID)
         self.assertEqual(payload["transcriptWords"], 2)
+
+    def test_the_cache_is_keyed_by_the_provider_and_the_model(self):
+        # A summary of provider A must not be served after the
+        # configuration was switched to provider B.
+        transcript = {"text": "hello world", "words": 2, "title": "T",
+                      "language": {"code": "en", "name": "English",
+                                   "autoGenerated": True}}
+        other = self.config(base_url="https://other.invalid/v1",
+                            model="other-model")
+        with mock.patch.object(summarizer, "fetch_transcript",
+                               return_value=transcript):
+            first = summarizer.get_summary(VIDEO_ID, config=self.config())
+            again = summarizer.get_summary(VIDEO_ID, config=self.config())
+            other_one = summarizer.get_summary(VIDEO_ID, config=other)
+        self.assertFalse(first["cached"])
+        self.assertTrue(again["cached"])
+        self.assertEqual(again["provider"], "https://api.example.invalid/v1")
+        # the provider changed: the old summary is not served again
+        self.assertFalse(other_one["cached"])
+        self.assertEqual(other_one["provider"], "https://other.invalid/v1")
+        self.assertEqual(other_one["model"], "other-model")
+        self.assertEqual(len(self.fake.calls), 2)  # one request per provider
+
+    def test_the_cache_is_keyed_by_the_model(self):
+        transcript = {"text": "hello world", "words": 2, "title": "T",
+                      "language": {"code": "en", "name": "English",
+                                   "autoGenerated": True}}
+        other = self.config(model="other-model")
+        with mock.patch.object(summarizer, "fetch_transcript",
+                               return_value=transcript):
+            summarizer.get_summary(VIDEO_ID, config=self.config())
+            second = summarizer.get_summary(VIDEO_ID, config=other)
+        self.assertFalse(second["cached"])
+        self.assertEqual(second["model"], "other-model")
+
+    def test_without_a_configuration_the_transcript_is_not_fetched(self):
+        # Fail fast: the app must not talk to YouTube for a request that
+        # cannot succeed.
+        config = self.config()
+        config.pop("api_key")
+        with mock.patch.object(summarizer, "fetch_transcript") as fetch:
+            with self.assertRaises(NotConfigured):
+                summarizer.get_summary(VIDEO_ID, config=config)
+            fetch.assert_not_called()
+        self.assertEqual(self.fake.calls, [])
+
+    def test_an_unexpected_transcript_failure_does_not_reach_the_user(self):
+        with mock.patch.object(summarizer, "fetch_transcript",
+                               side_effect=RuntimeError("HTTP 403 boom")):
+            with self.assertRaises(summarizer.FetchBroken) as caught:
+                summarizer.get_summary(VIDEO_ID, config=self.config())
+        self.assertNotIn("403", caught.exception.message)
+        self.assertNotIn("boom", caught.exception.message)
+        self.assertIn("403", caught.exception.detail)  # the log keeps it
 
 
 class TestApiRoute(unittest.TestCase):
@@ -414,6 +529,7 @@ class TestApiRoute(unittest.TestCase):
             (LLMUpstreamError("x", upstream_status=429), 502, "llm_upstream_error"),
             (LLMEmpty("x"), 502, "llm_empty"),
             (LLMBadResponse("x"), 502, "llm_bad_response"),
+            (summarizer.SummaryTimeout("x"), 504, "timeout"),
         ]
         for error, status, state in cases:
             got_status, body = self.call(port, error)

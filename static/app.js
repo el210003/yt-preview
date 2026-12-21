@@ -275,7 +275,16 @@ const SUMMARY_ERROR_MESSAGES = {
   llm_upstream_error: "The summarizer provider returned an error.",
   llm_empty: "The summarizer returned an empty answer.",
   llm_bad_response: "The summarizer returned an unexpected answer.",
+  timeout: "The request took too long. Try again.",
 };
+
+// The server answers with a curated message per state. A message that
+// looks like a raw error (an exception, an upstream status, an
+// unexpected failure) is ignored in favour of the text of the state: the
+// technical detail belongs into the log of the server, not into the UI.
+function looksLikeRawError(text) {
+  return /traceback|exception|http \d|unexpected /i.test(text);
+}
 
 // A state that is not a failure of the app: it is a plain statement
 // about the video, so it is rendered as an info box and not as an error.
@@ -305,7 +314,7 @@ async function loadSummary(item) {
   els.summaryBox.innerHTML = '<div class="summary-loading">Summarizing…</div>';
 
   try {
-    const res = await fetch(`/api/summary?v=${vid}`);
+    const res = await fetch(`/api/summary?v=${encodeURIComponent(vid)}`);
     const data = await res.json().catch(() => ({}));
     if (requestId !== summaryState.requestId) return;  // a newer click won
     if (!res.ok || data.state !== "ok") {
@@ -365,7 +374,9 @@ function renderSummary(data) {
 }
 
 function renderSummaryError(state, message) {
-  const text = message || SUMMARY_ERROR_MESSAGES[state] || "The summary failed.";
+  const fallback = SUMMARY_ERROR_MESSAGES[state] || "The summary failed.";
+  const serverMessage = message && !looksLikeRawError(message) ? message : "";
+  const text = serverMessage || fallback;
   const kind = SUMMARY_INFO_STATES.has(state) ? "summary-info" : "summary-error";
   els.summaryBox.innerHTML =
     `<div class="${kind}" data-state="${escapeHTML(state)}">${escapeHTML(text)}</div>`;

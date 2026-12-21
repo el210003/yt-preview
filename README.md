@@ -114,9 +114,15 @@ config file:
 
 | what | environment variable | `config.json` key |
 |---|---|---|
-| the API endpoint (include `/v1` if the provider wants it) | `YT_SUMMARY_BASE_URL` | `base_url` |
+| the API endpoint | `YT_SUMMARY_BASE_URL` | `base_url` |
 | the model | `YT_SUMMARY_MODEL` | `model` |
 | the API key | `YT_SUMMARY_API_KEY` | `api_key` |
+
+The base url may be given with or without the version prefix: a base url
+**without a path** (`https://api.example.com`) gets the usual `/v1`
+appended, a base url **with a path** (`http://localhost:8888/v1`,
+`https://api.example.com/openai/v1`) is used exactly as it is. The request
+then goes to `<base url>/chat/completions`.
 
 The config file is looked up in this order:
 
@@ -173,10 +179,15 @@ crashing.
 - the transcript is capped at **12,000 characters** before it is sent to
   the provider; when that happened the answer says
   `"transcriptTruncated": true` and the UI shows a note,
-- a successful summary is cached per video id in memory, so a second
-  click does not cost a second call (`"cached": true`),
+- a successful summary is cached **per video id *and* per provider/model**,
+  so a second click does not cost a second call (`"cached": true`) and a
+  summary of another provider is never served under the new name,
 - the provider and the model are always part of the answer, so it is
-  always clear where a summary came from.
+  always clear where a summary came from,
+- one request has **one budget of 90 seconds** for the transcript fetch
+  (at most 45 of them) *and* the provider call, so a request cannot pin a
+  server thread for minutes. When the budget is over the answer is
+  `timeout` (504).
 
 ### The states
 
@@ -189,17 +200,34 @@ look like one.
 | `ok` | 200 | the summary |
 | `invalid_request` | 400 | missing or invalid video id |
 | `no_transcript` | 404 | the video is playable but has no caption track |
-| `video_unavailable` | 404 | the video cannot be played (removed / private) |
-| `fetch_broken` | 502 | every known-good innertube client failed — YouTube changed something |
+| `video_unavailable` | 404 | the video cannot be played (removed / private / age-restricted / members-only) |
+| `fetch_broken` | 502 | the transcript could not be read — YouTube changed something, or the caption track downloaded without a single cue |
 | `network_error` | 502 | YouTube could not be reached |
 | `not_configured` | 503 | no base url / model / key (the message says which) |
 | `llm_timeout` | 504 | the provider did not answer in time |
 | `llm_upstream_error` | 502 | the provider answered with 429/5xx (its status is in `status`) |
 | `llm_empty` | 502 | the model answered without usable content |
 | `llm_bad_response` | 502 | the answer was not the JSON that was asked for and could not be salvaged |
+| `timeout` | 504 | the overall budget of the request (90 s) was over |
 
 A failure is never cached as if it were a result — only a successful
 summary is.
+
+The technical detail of a failure (an HTTP status, a parser message, an
+exception) goes into the log of the server; the browser only ever sees the
+message of the state.
+
+### How the transcript is found
+
+The transcript comes from the video's own caption tracks, without an API
+key. The fetch uses YouTube's innertube player endpoint with a short list
+of known-good client versions (`KNOWN_CLIENTS` in `ytb/transcript.py`); if
+YouTube retires one, the next one is tried, and if every client fails the
+answer is `fetch_broken` — never a wrong "this video has no transcript".
+
+A video that has a caption track but whose caption download carries **no
+cue** is also `fetch_broken`: the timedtext urls answer 200 with an empty
+body, and that must not be reported as "this video has no transcript".
 
 ### Privacy
 
