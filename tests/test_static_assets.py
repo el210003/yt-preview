@@ -335,6 +335,26 @@ class TestClientSourceSmokeChecks(unittest.TestCase):
         self.assertIn('name="app-build"', html)
         self.assertIn("__BUILD_ID__", html)
 
+    def test_the_source_encodes_the_video_id_of_the_summary_query(self):
+        # Source check: the video id is put into the query url, so it has
+        # to be encoded.
+        script = self.read_static("app.js")
+        self.assertIn("encodeURIComponent(vid)", script)
+
+    def test_every_summary_state_has_a_message_in_the_client(self):
+        # Source check: every state the server can answer has its own text
+        # in the client, so no state is shown as a generic failure.
+        script = self.read_static("app.js")
+        match = re.search(r"const SUMMARY_ERROR_MESSAGES = \{(.*?)\n\}",
+                          script, re.DOTALL)
+        self.assertIsNotNone(match)
+        body = match.group(1)
+        for state in ("invalid_request", "no_transcript", "video_unavailable",
+                      "fetch_broken", "network_error", "not_configured",
+                      "llm_timeout", "llm_upstream_error", "llm_empty",
+                      "llm_bad_response", "timeout"):
+            self.assertIn(f"{state}:", body, state)
+
 
 if __name__ == "__main__":
     unittest.main()

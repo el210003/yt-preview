@@ -3,3 +3,7 @@ __pycache__/
 server.log
 .venv/
 venv/
+
+# Local configuration of the summarizer: it can hold an API key.
+config.json
+*.local.json

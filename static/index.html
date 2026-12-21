@@ -128,6 +128,16 @@
       <button id="pv-copy" class="btn-ghost">Copy link</button>
     </div>
     <div id="copy-feedback" class="hidden">Link copied ✓</div>
+
+    <!-- Summary: the transcript of the video is summarized by the
+         configured external provider. Every state (no transcript, not
+         available, broken fetch, provider error, …) has its own
+         message, so "this video has no transcript" never looks like a
+         crash. -->
+    <div class="pv-summary">
+      <button id="pv-summary-btn" type="button" class="btn-ghost">✨ Summarize this video</button>
+      <div id="pv-summary-box" class="summary-box hidden" aria-live="polite"></div>
+    </div>
   </dialog>
 
   <script src="app.js"></script>
