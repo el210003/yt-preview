@@ -147,6 +147,14 @@ class TestCaptionXml(unittest.TestCase):
         # a line break inside a cue becomes a space
         self.assertEqual(cues[1]["text"], "second cue")
 
+    def test_the_speaker_tags_are_stripped(self):
+        # <s> marks a speaker change in the srv3 format: it is not text.
+        xml = '<transcript><p t="1" d="2">hello <s>world</s></p></transcript>'
+        cues = parse_caption_xml(xml)
+        self.assertNotIn("<s>", cues[0]["text"])
+        self.assertNotIn("</s>", cues[0]["text"])
+        self.assertEqual(cues[0]["text"], "hello world")
+
     def test_garbage_gives_no_cues(self):
         self.assertEqual(parse_caption_xml("<html>not a transcript</html>"), [])
 
@@ -385,6 +393,37 @@ class TestFetchTranscript(TranscriptTestBase):
             transcript.fetch_transcript("rHux0gMZ3Eg")
         self.assertEqual(caught.exception.state, "fetch_broken")
 
+    def test_an_unavailable_client_with_a_transport_failure_is_broken(self):
+        # A retired client version answers HTTP 400 and a broken one
+        # answers with a body that cannot be read: neither of them says
+        # anything about the video, so they must not let the "unavailable"
+        # of a single client decide the state.
+        calls = {"n": 0}
+
+        def player(client_name, client_version):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return player_response(tracks=None, status="ERROR",
+                                       reason="This video is unavailable",
+                                       details=False)
+            if calls["n"] == 2:
+                return transcript._HttpError(400, "bad request")
+            return "not json at all"
+
+        self.fake.player = player
+        with self.assertRaises(FetchBroken) as caught:
+            transcript.fetch_transcript("rHux0gMZ3Eg")
+        self.assertEqual(caught.exception.state, "fetch_broken")
+
+    def test_every_client_that_answers_must_agree_for_video_unavailable(self):
+        # All clients say the same thing: only then it is the video.
+        self.fake.player = lambda *a: player_response(
+            tracks=None, status="ERROR", reason="This video is unavailable",
+            details=False)
+        with self.assertRaises(VideoUnavailable) as caught:
+            transcript.fetch_transcript("rHux0gMZ3Eg")
+        self.assertEqual(caught.exception.state, "video_unavailable")
+
     def test_a_network_error_is_its_own_state(self):
         self.fake.player_error = transcript.NetworkError("boom")
         with self.assertRaises(NetworkError) as caught:
@@ -430,6 +469,18 @@ class TestFetchTranscript(TranscriptTestBase):
         url = "https://www.youtube.com/api/timedtext?v=abc&fmt=srv3&lang=en"
         self.assertEqual(transcript._caption_url(url),
                          "https://www.youtube.com/api/timedtext?v=abc&lang=en")
+
+    def test_a_leading_format_parameter_is_stripped(self):
+        # The format parameter can be the first one of the query.
+        url = "https://www.youtube.com/api/timedtext?fmt=srv3&v=abc&lang=en"
+        self.assertEqual(transcript._caption_url(url),
+                         "https://www.youtube.com/api/timedtext?v=abc&lang=en")
+        self.assertEqual(
+            transcript._caption_url("https://x/timedtext?FMT=SRV3"),
+            "https://x/timedtext")
+        self.assertEqual(
+            transcript._caption_url("https://x/timedtext?FMT=SRV3&v=1"),
+            "https://x/timedtext?v=1")
 
     def test_the_consent_page_is_answered_with_the_consent_cookie(self):
         self.fake.page = CONSENT_PAGE

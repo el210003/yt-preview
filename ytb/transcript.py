@@ -82,7 +82,9 @@ _API_KEY_RE = re.compile(r'"INNERTUBE_API_KEY":\s*"([a-zA-Z0-9_-]+)"')
 _CUE_RE = re.compile(r"<text\b([^>]*)>(.*?)</text>", re.S)
 # The srv3 format uses <p t="1.36" d="1.68"> instead of <text start=… dur=…>.
 _SRV3_CUE_RE = re.compile(r"<p\b([^>]*)>(.*?)</p>", re.S)
-_BR_RE = re.compile(r"<br\s*/?>", re.I)
+# Markup inside a cue: a line break and the speaker tags of the srv3
+# format. They are not part of the text that is spoken.
+_MARKUP_RE = re.compile(r"<br\s*/?>|</?s(?:\s[^>]*)?>", re.I)
 _ATTR_RE = re.compile(r'([a-zA-Z_]+)\s*=\s*"([^"]*)"')
 _CONSENT_VALUE_RE = re.compile(r'name="v"\s+value="([^"]*)"')
 
@@ -377,6 +379,7 @@ def _find_caption_tracks(api_key: str, video_id: str,
     reasons: list[str] = []
     saw_unavailable = False
     saw_contradiction = False
+    saw_transport_failure = False
     saw_network_error = False
 
     for client_name, client_version in KNOWN_CLIENTS:
@@ -386,6 +389,10 @@ def _find_caption_tracks(api_key: str, video_id: str,
             raw = _http_post_json(url, payload, headers,
                                    _call_timeout(timeout, deadline))
         except _HttpError as exc:
+            # A retired client version answers HTTP 400. It says nothing
+            # about the video, so it must not be the only thing that
+            # decides the state.
+            saw_transport_failure = True
             reasons.append(f"{client_name} {client_version}: HTTP {exc.status}")
             continue
         except NetworkError as exc:
@@ -396,9 +403,11 @@ def _find_caption_tracks(api_key: str, video_id: str,
         try:
             player = json.loads(raw)
         except ValueError:
+            saw_transport_failure = True
             reasons.append(f"{client_name} {client_version}: malformed response")
             continue
         if not isinstance(player, dict):
+            saw_transport_failure = True
             reasons.append(f"{client_name} {client_version}: unexpected response")
             continue
 
@@ -420,7 +429,10 @@ def _find_caption_tracks(api_key: str, video_id: str,
         reasons.append(f"{client_name} {client_version}: {verdict.get('reason') or kind}")
 
     detail = "; ".join(reasons)
-    if saw_unavailable and not saw_contradiction and not saw_network_error:
+    if (saw_unavailable and not saw_contradiction
+            and not saw_transport_failure and not saw_network_error):
+        # Every client that answered agrees that the video is gone and
+        # none of them failed: only then it really is gone.
         raise VideoUnavailable(detail or "the video is unavailable")
     if saw_network_error and not saw_unavailable:
         raise NetworkError(detail)
@@ -554,7 +566,7 @@ def parse_caption_xml(xml_text: str) -> list[dict]:
 
     cues: list[dict] = []
     for attrs, raw in matches:
-        text = _BR_RE.sub(" ", raw)
+        text = _MARKUP_RE.sub(" ", raw)
         text = html.unescape(html.unescape(text))
         text = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
         text = text.replace("\\n", " ")
@@ -575,15 +587,32 @@ def _as_float(value) -> float | None:
         return None
 
 
+# The format parameter of the caption url, with the separator that
+# belongs to it.
+_FMT_RE = re.compile(r"([?&])fmt=[^&]*(&)?", re.I)
+
+
+def _strip_fmt(match: "re.Match") -> str:
+    """Drop the format parameter and keep the url valid.
+
+    The parameter is removed whether it is the first one (``?fmt=…``) or
+    a later one (``&fmt=…``): the separator in front of it is kept when
+    other parameters follow, otherwise it is dropped as well.
+    """
+    if match.group(2):  # other parameters follow: keep the separator
+        return match.group(1)
+    return ""
+
+
 def _caption_url(base_url: str) -> str:
     """The plain XML caption url (the format parameter is dropped).
 
     The format parameter is removed whatever its case and whatever the
-    format is (``&fmt=srv3``, ``&fmt=SRV3``, ``&fmt=srv1``, ``&fmt=vtt``,
+    format is (``?fmt=srv3``, ``&fmt=SRV3``, ``&fmt=srv1``, ``&fmt=vtt``,
     ``&fmt=json3``): the parser understands the XML formats, and asking
     for another format only produces a body that cannot be read.
     """
-    return re.sub(r"&fmt=[^&]*", "", base_url or "", flags=re.I)
+    return _FMT_RE.sub(_strip_fmt, base_url or "")
 
 
 # ------------------------------------------------------------------- fetch
