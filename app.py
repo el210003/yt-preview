@@ -22,7 +22,9 @@ import urllib.parse
 from email.utils import parsedate_to_datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
+from ytb.summarizer import SummarizerError, get_summary
 from ytb.trends import TrendsBusy, TrendsError, get_trends
+from ytb.transcript import TranscriptError
 from ytb.youtube_search import YouTubeSearchError, fetch_full_description, search_youtube
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -101,6 +103,8 @@ def make_handler():
                     return self._api_description(parsed)
                 if path == "/api/trends":
                     return self._api_trends(parsed)
+                if path == "/api/summary":
+                    return self._api_summary(parsed)
                 if path == "/api/version":
                     return self._api_version(parsed)
                 return super().do_GET()
@@ -184,6 +188,37 @@ def make_handler():
                 return self._send_json({"error": f"Trends unavailable: {exc}"}, status=502)
             except Exception as exc:  # noqa: BLE001 — never drop the connection
                 return self._send_json({"error": f"Trends error: {exc}"}, status=502)
+            return self._send_json(payload)
+
+        def _api_summary(self, parsed):
+            # The summary has two halves that fail independently: the
+            # transcript fetch and the summarizer provider. Every state
+            # gets its own answer, so "this video has no transcript" is
+            # never mixed up with "the fetch is broken" or "the
+            # summarizer is not configured".
+            qs = urllib.parse.parse_qs(parsed.query)
+            video_id = (qs.get("v") or [""])[0].strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+                return self._send_json(
+                    {"state": "invalid_request",
+                     "message": "missing or invalid video id"},
+                    status=400,
+                )
+            try:
+                payload = get_summary(video_id)
+            except SummarizerError as exc:
+                return self._send_json(exc.payload(), status=exc.status)
+            except TranscriptError as exc:
+                return self._send_json(
+                    {"state": exc.state, "message": exc.message},
+                    status=exc.status,
+                )
+            except Exception:  # noqa: BLE001 — never drop the connection
+                return self._send_json(
+                    {"state": "fetch_broken",
+                     "message": "The summary could not be produced."},
+                    status=502,
+                )
             return self._send_json(payload)
 
         def _api_version(self, parsed):
