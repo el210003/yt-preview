@@ -121,11 +121,15 @@
       <span id="pv-views" class="badge hidden"></span>
       <span id="pv-date" class="badge hidden"></span>
     </div>
-    <p id="pv-snippet"></p>
-    <a id="pv-url" href="#" target="_blank" rel="noopener"></a>
+    <!-- The actions sit at the top of the modal, right under the badges.
+         The Summarize control has to be visible the moment the modal
+         opens, without scrolling inside the modal (issue #7): it used
+         to be the last element of the modal, so a long description
+         pushed it out of the visible box. -->
     <div class="pv-actions">
       <a id="pv-open" class="btn-primary" href="#" target="_blank" rel="noopener">Open on YouTube ↗</a>
       <button id="pv-copy" class="btn-ghost">Copy link</button>
+      <button id="pv-summary-btn" type="button" class="btn-ghost">✨ Summarize this video</button>
     </div>
     <div id="copy-feedback" class="hidden">Link copied ✓</div>
 
@@ -133,11 +137,14 @@
          configured external provider. Every state (no transcript, not
          available, broken fetch, provider error, …) has its own
          message, so "this video has no transcript" never looks like a
-         crash. -->
+         crash. The result appears right under the button that asked for
+         it; the button itself stays where it is. -->
     <div class="pv-summary">
-      <button id="pv-summary-btn" type="button" class="btn-ghost">✨ Summarize this video</button>
       <div id="pv-summary-box" class="summary-box hidden" aria-live="polite"></div>
     </div>
+
+    <p id="pv-snippet"></p>
+    <a id="pv-url" href="#" target="_blank" rel="noopener"></a>
   </dialog>
 
   <script src="app.js"></script>

@@ -500,6 +500,11 @@ main { max-width: 1200px; margin: 0 auto; padding: 0 1.25rem 4rem; }
 
 dialog {
   width: min(560px, 92vw);
+  /* The modal must fit the viewport at any window height and must
+     always scroll inside itself - never grow past the window and never
+     push its own controls out of sight (issue #7). */
+  max-height: calc(100vh - 2rem);
+  overflow: auto;
   background: var(--surface);
   color: var(--text);
   border: 1px solid var(--border);
@@ -525,11 +530,24 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.65); backdrop-filter: blur(3px); 
 
 #pv-thumb {
   width: 100%;
+  /* A tall thumbnail must not push the actions out of the viewport. */
+  max-height: 28vh;
+  object-fit: cover;
   border-radius: 10px;
   margin-bottom: 1rem;
 }
 
-#pv-title { font-size: 1.2rem; line-height: 1.35; margin: 0 0 0.75rem; }
+#pv-title {
+  font-size: 1.2rem;
+  line-height: 1.35;
+  margin: 0 0 0.75rem;
+  /* Two lines are enough to recognise the video; the full title is in
+     the tooltip. A long title must not push the actions down. */
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
 
 .pv-badges { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.9rem; }
 
@@ -544,7 +562,17 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.65); backdrop-filter: blur(3px); 
 
 .badge.channel { background: var(--accent-soft); border-color: transparent; color: var(--accent); font-weight: 600; }
 
-#pv-snippet { color: var(--muted); font-size: 0.9rem; line-height: 1.5; margin: 0 0 0.9rem; }
+/* The description is capped and scrolls on its own: a long description
+   must not push the actions (and with them the Summarize button) out of
+   the visible box (issue #7). */
+#pv-snippet {
+  color: var(--muted);
+  font-size: 0.9rem;
+  line-height: 1.5;
+  margin: 0 0 0.9rem;
+  max-height: 9rem;
+  overflow-y: auto;
+}
 
 #pv-url {
   display: block;
@@ -554,7 +582,7 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.65); backdrop-filter: blur(3px); 
   margin-bottom: 1.2rem;
 }
 
-.pv-actions { display: flex; gap: 0.6rem; }
+.pv-actions { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; }
 
 .btn-primary {
   background: var(--accent);
@@ -583,13 +611,18 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.65); backdrop-filter: blur(3px); 
 
 /* ------------------------------------------------------------- summary */
 
-.pv-summary {
-  margin-top: 1rem;
-  padding-top: 1rem;
-  border-top: 1px solid var(--border);
-}
+.pv-summary { margin: 0; }
 
-.summary-box { margin-top: 0.8rem; font-size: 0.9rem; }
+/* The result is capped and scrolls on its own: a long summary must not
+   make the modal grow past the viewport. */
+.summary-box {
+  margin-top: 0.9rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.9rem;
+  max-height: 40vh;
+  overflow-y: auto;
+}
 
 .summary-loading { color: var(--muted); }
 
