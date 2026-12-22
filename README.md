@@ -7,7 +7,7 @@ A small local program to **search YouTube and browse video titles with their pre
 - **Live YouTube search** — searches YouTube's public results directly. No API key, no account.
 - **Card grid results** — thumbnails with duration badges, channel, views and publish date at a glance.
 - **Preview modal** — click any card for full context: channel, description, views, duration, date, URL.
-- **AI summary** — summarize the video from its transcript with any OpenAI-compatible provider (opt-in, needs your own key).
+- **AI summary** — summarize the video from its transcript with any OpenAI-compatible provider (opt-in, needs your own key). The button is always visible in the preview modal.
 - **Sort** — by relevance, newest or oldest (live videos sort as newest).
 - **Select & open** — open the video on YouTube or copy its URL.
 - **100% local** — the server runs on your machine; results are cached briefly in memory.
@@ -46,7 +46,7 @@ Then open **http://127.0.0.1:8000** in your browser, type a query and press **Se
 | Copy URL | "Copy link" button |
 | Sort results | Relevance / Newest / Oldest segmented control |
 | Browse trending searches | "🔥 Trending" button, then pick a **Location** and a **Category** |
-| Summarize a video | "✨ Summarize this video" button in the preview modal |
+| Summarize a video | "✨ Summarize this video" button in the preview modal (always visible, no scrolling needed) |
 
 Command-line options:
 
@@ -106,6 +106,21 @@ is hard-coded.
 
 Phase 2 (getting the transcript from the audio with speech-to-text) is
 **not** part of this: a video without a caption track has no summary.
+
+### Where the button is
+
+The **✨ Summarize this video** button sits in the action row of the preview
+modal, right under the title: **"Open on YouTube ↗"**, **"Copy link"** and
+**"✨ Summarize this video"** stand next to each other, so the control is
+visible the moment the modal opens - the user never has to scroll inside
+the modal to find it, and the button is never hidden (no key configured,
+no transcript - it always says what is wrong instead).
+
+The result appears right under the button that asked for it.
+
+The modal itself is capped: it has its own `max-height` and scrolls
+**inside itself**, and the description has its own scroll, so neither a long
+description nor a long summary can grow the modal past the window.
 
 ### Configuration
 
@@ -291,6 +306,7 @@ youtube-title-browser/
     ├── test_loaders.py
     ├── test_static_assets.py
     ├── test_summarizer.py
+    ├── test_summary_visibility.py
     ├── test_transcript.py
     └── test_trends.py
 ```
