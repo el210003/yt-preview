@@ -206,6 +206,7 @@ function videoIdOf(url) {
 function openModal(item) {
   modalItem = item;
   els.title.textContent = item.title;
+  els.title.title = item.title;  // the title is clamped to two lines
   els.channel.textContent = item.channel || "Unknown channel";
   els.snippet.textContent = item.snippet || "No description.";  // brief first
   els.url.textContent = item.url;
