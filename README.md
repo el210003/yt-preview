@@ -132,6 +132,13 @@ config file:
 | the API endpoint | `YT_SUMMARY_BASE_URL` | `base_url` |
 | the model | `YT_SUMMARY_MODEL` | `model` |
 | the API key | `YT_SUMMARY_API_KEY` | `api_key` |
+| the transcript cap in characters (optional, default 200,000) | `YT_SUMMARY_MAX_TRANSCRIPT_CHARS` | `max_transcript_chars` |
+
+`max_transcript_chars` bounds how much of the transcript is sent to the
+model in one request. The default is **200,000 characters** (about 47,000
+tokens / 4.5 hours of speech), so a long tutorial is sent whole. Lower it
+when the configured model has a smaller context window; a transcript above
+the cap is truncated and the answer says `"transcriptTruncated": true`.
 
 The base url may be given with or without the version prefix: a base url
 **without a path** (`https://api.example.com`) gets the usual `/v1`
@@ -186,13 +193,16 @@ crashing.
   "keyPoints": ["…", "…"],
   "abstract": "…",
   "transcriptWords": 10671,
-  "transcriptTruncated": true,
+  "transcriptTruncated": false,
   "cached": false
 }
 ```
 
-- the transcript is capped at **12,000 characters** before it is sent to
-  the provider; when that happened the answer says
+- the transcript is capped at **200,000 characters** by default, which is
+  about 47,000 tokens / 4.5 hours of speech, so a long tutorial is sent
+  whole; the optional `max_transcript_chars` setting changes the cap (lower
+  it for a model with a smaller context window). Only a transcript above
+  the cap is truncated; when that happened the answer says
   `"transcriptTruncated": true` and the UI shows a note,
 - a successful summary is cached **per video id *and* per provider/model**,
   so a second click does not cost a second call (`"cached": true`) and a

@@ -126,7 +126,8 @@ class TestConfig(unittest.TestCase):
     def test_a_missing_file_is_ignored(self):
         config = summarizer.load_config(env={}, paths=[
             os.path.join(self.tmp.name, "does-not-exist.json")])
-        self.assertEqual(config, {"base_url": None, "model": None, "api_key": None})
+        self.assertEqual(config, {"base_url": None, "model": None, "api_key": None,
+                                  "max_transcript_chars": None})
 
     def test_a_broken_file_is_ignored(self):
         path = os.path.join(self.tmp.name, "broken.json")
@@ -139,6 +140,22 @@ class TestConfig(unittest.TestCase):
         paths = summarizer.config_paths()
         self.assertTrue(paths[0].endswith(os.path.join("", "config.json")))
         self.assertIn(".yt-preview", paths[1])
+
+    def test_the_transcript_cap_can_come_from_the_config_file(self):
+        path = self.write("config.json", {"max_transcript_chars": 50000})
+        config = summarizer.load_config(env={}, paths=[path])
+        self.assertEqual(config["max_transcript_chars"], 50000)
+
+    def test_the_transcript_cap_can_come_from_the_environment(self):
+        config = summarizer.load_config(
+            env={"YT_SUMMARY_MAX_TRANSCRIPT_CHARS": "50000"}, paths=[])
+        self.assertEqual(config["max_transcript_chars"], 50000)
+
+    def test_an_invalid_transcript_cap_is_ignored(self):
+        for value in ("lots", 0, -5, True):
+            path = self.write("cap.json", {"max_transcript_chars": value})
+            config = summarizer.load_config(env={}, paths=[path])
+            self.assertIsNone(config["max_transcript_chars"], value)
 
 
 class TestRequestShape(SummarizerTestBase):
@@ -324,12 +341,30 @@ class TestResponses(SummarizerTestBase):
 
 
 class TestTruncation(SummarizerTestBase):
-    def test_a_long_transcript_is_capped(self):
-        long_text = "word " * 20000
+    def test_a_long_tutorial_transcript_is_not_truncated(self):
+        # ~15,000 words: a one-and-a-half-hour tutorial. It used to be cut
+        # at 12,000 characters; the whole transcript must be sent now.
+        long_text = "word " * 15000
+        result = summarizer.summarize_transcript(long_text, config=self.config())
+        self.assertFalse(result["transcriptTruncated"])
+        sent = self.fake.last["payload"]["messages"][1]["content"]
+        self.assertIn(long_text.strip(), sent)
+
+    def test_a_transcript_above_the_cap_is_still_truncated(self):
+        long_text = "word " * (summarizer.MAX_TRANSCRIPT_CHARS // 5 + 1000)
         result = summarizer.summarize_transcript(long_text, config=self.config())
         self.assertTrue(result["transcriptTruncated"])
         sent = self.fake.last["payload"]["messages"][1]["content"]
         self.assertLess(len(sent), len(long_text))
+
+    def test_the_cap_can_be_lowered_for_a_smaller_context_model(self):
+        text = "word " * 400  # 2,000 characters
+        lower = summarizer.summarize_transcript(
+            text, config=self.config(max_transcript_chars=1000))
+        self.assertTrue(lower["transcriptTruncated"])
+        higher = summarizer.summarize_transcript(
+            text, config=self.config(max_transcript_chars=4000))
+        self.assertFalse(higher["transcriptTruncated"])
 
     def test_a_short_transcript_is_not_truncated(self):
         result = summarizer.summarize_transcript("a short transcript",
@@ -563,10 +598,14 @@ class TestApiRoute(unittest.TestCase):
         self.assertEqual(json.loads(body.decode("utf-8"))["state"], "ok")
 
     def test_every_answer_has_a_state(self):
+        import app
+
         port = self.serve()
-        for path in (f"/api/summary?v={VIDEO_ID}", "/api/summary?v=nope"):
-            _status, body = self.get(port, path)
-            self.assertIn("state", json.loads(body.decode("utf-8")))
+        ok = {"state": "ok", "videoId": VIDEO_ID}
+        with mock.patch.object(app, "get_summary", return_value=ok):
+            for path in (f"/api/summary?v={VIDEO_ID}", "/api/summary?v=nope"):
+                _status, body = self.get(port, path)
+                self.assertIn("state", json.loads(body.decode("utf-8")))
 
 
 if __name__ == "__main__":

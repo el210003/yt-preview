@@ -39,10 +39,14 @@ from ytb.transcript import (
     log_detail,
 )
 
-# The transcript is capped before it is sent to the model: a long tutorial
-# has ~10,700 words and does not fit into a sensible request. The user is
-# told when that happened (``transcriptTruncated``).
-MAX_TRANSCRIPT_CHARS = 12000
+# The transcript is sent to the model in one request. The cap only keeps a
+# runaway transcript (or a small-context model) from producing an oversized
+# request: 200,000 characters is about 47,000 tokens / 4.5 hours of speech,
+# and a 74,000-character tutorial is summarized whole in ~13 s in practice.
+# Lower it with ``max_transcript_chars`` when the configured model has a
+# smaller context window. A transcript above the cap is truncated and the
+# user is told (``transcriptTruncated``).
+MAX_TRANSCRIPT_CHARS = 200000
 
 # Reasoning models spend their tokens on the reasoning and can come back
 # with an empty answer, so the budget is generous. 1024 was not enough in
@@ -63,8 +67,11 @@ TRANSCRIPT_BUDGET_SECONDS = 45
 ENV_BASE_URL = "YT_SUMMARY_BASE_URL"
 ENV_MODEL = "YT_SUMMARY_MODEL"
 ENV_API_KEY = "YT_SUMMARY_API_KEY"
+ENV_MAX_TRANSCRIPT_CHARS = "YT_SUMMARY_MAX_TRANSCRIPT_CHARS"
 
 CONFIG_KEYS = ("base_url", "model", "api_key")
+# Optional keys have a default and are never part of missing_parts().
+OPTIONAL_CONFIG_KEYS = ("max_transcript_chars",)
 
 # The summary cache: a summary is a paid request, so a video that was
 # already summarized must not be billed twice.
@@ -196,7 +203,23 @@ def _read_config_file(path: str) -> dict:
         return {}
     if not isinstance(data, dict):
         return {}
-    return {key: data.get(key) for key in CONFIG_KEYS if data.get(key)}
+    return {key: data.get(key) for key in CONFIG_KEYS + OPTIONAL_CONFIG_KEYS
+            if data.get(key)}
+
+
+def _positive_int(value) -> int | None:
+    """A positive whole number, or None when the value is not one.
+
+    The environment always holds strings, a config file may hold a number;
+    booleans are not numbers here.
+    """
+    if isinstance(value, bool):
+        return None
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
 
 
 def load_config(env: dict | None = None, paths: list[str] | None = None) -> dict:
@@ -205,7 +228,8 @@ def load_config(env: dict | None = None, paths: list[str] | None = None) -> dict
     The environment wins over the config files, ``config.json`` next to
     ``app.py`` wins over ``~/.yt-preview/config.json``. Every field is
     resolved on its own, so a file that only carries the model does not
-    hide the key of the other file.
+    hide the key of the other file. ``max_transcript_chars`` is optional:
+    ``None`` means the default cap, and an invalid value is ignored.
     """
     env = os.environ if env is None else env
     paths = config_paths() if paths is None else paths
@@ -217,13 +241,17 @@ def load_config(env: dict | None = None, paths: list[str] | None = None) -> dict
 
     for env_name, key in ((ENV_BASE_URL, "base_url"),
                           (ENV_MODEL, "model"),
-                          (ENV_API_KEY, "api_key")):
+                          (ENV_API_KEY, "api_key"),
+                          (ENV_MAX_TRANSCRIPT_CHARS, "max_transcript_chars")):
         value = env.get(env_name)
         if value and str(value).strip():
             config[key] = str(value).strip()
 
-    return {key: (str(config[key]).strip() if config.get(key) else None)
-            for key in CONFIG_KEYS}
+    result = {key: (str(config[key]).strip() if config.get(key) else None)
+              for key in CONFIG_KEYS}
+    result["max_transcript_chars"] = _positive_int(
+        config.get("max_transcript_chars"))
+    return result
 
 
 def missing_parts(config: dict) -> list[str]:
@@ -433,7 +461,9 @@ def summarize_transcript(text: str, title: str = "",
     if deadline is not None and deadline.expired():
         raise SummaryTimeout(f"the deadline of {deadline.seconds:g}s is over")
 
-    capped, truncated = cap_transcript(text)
+    limit = (_positive_int(config.get("max_transcript_chars"))
+             or MAX_TRANSCRIPT_CHARS)
+    capped, truncated = cap_transcript(text, limit)
     payload = {
         "model": config["model"],
         "messages": build_messages(capped, title),
