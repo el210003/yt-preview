@@ -360,11 +360,19 @@ body {
 
 /* sort segmented control */
 
-.sort-row {
+.results-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  margin-top: 1.1rem;
+}
+
+.sort-row,
+.view-row {
   display: inline-flex;
   align-items: center;
   gap: 0.25rem;
-  margin-top: 1.1rem;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 999px;
@@ -379,7 +387,8 @@ body {
   letter-spacing: 0.06em;
 }
 
-.sort-btn {
+.sort-btn,
+.view-btn {
   font: inherit;
   font-size: 0.85rem;
   color: var(--muted);
@@ -391,8 +400,10 @@ body {
   transition: background 0.15s, color 0.15s;
 }
 
-.sort-btn:hover { color: var(--text); }
-.sort-btn.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.sort-btn:hover,
+.view-btn:hover { color: var(--text); }
+.sort-btn.active,
+.view-btn.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 
 /* ---------------------------------------------------------------- status */
 
@@ -480,6 +491,7 @@ main { max-width: 1200px; margin: 0 auto; padding: 0 1.25rem 4rem; }
 /* skeleton loading cards */
 
 .skeleton .thumb-wrap,
+.skeleton .list-thumb,
 .skeleton .line {
   background: linear-gradient(90deg, var(--surface2) 25%, #262633 50%, var(--surface2) 75%);
   background-size: 200% 100%;
@@ -488,8 +500,108 @@ main { max-width: 1200px; margin: 0 auto; padding: 0 1.25rem 4rem; }
 
 .skeleton .line { height: 0.8rem; border-radius: 6px; margin: 0.35rem 0.9rem; }
 .skeleton .line.short { width: 55%; }
+.list-item.skeleton .line { margin: 0; }
+.list-item.skeleton .line.short { width: 40%; }
 
 @keyframes shimmer { to { background-position: -200% 0; } }
+
+/* list view: one row per video with its YouTube link and a short description */
+
+#grid.list-view {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.list-item {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.7rem;
+  cursor: pointer;
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 0.9rem;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.list-item:hover,
+.list-item:focus-visible {
+  border-color: var(--accent);
+  background: var(--surface2);
+  outline: none;
+}
+
+.list-item .list-thumb {
+  position: relative;
+  flex: none;
+  width: clamp(112px, 16vw, 168px);
+  aspect-ratio: 16 / 9;
+  background: var(--surface2);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.list-item .list-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.list-item .list-thumb .duration {
+  position: absolute;
+  right: 0.3rem;
+  bottom: 0.3rem;
+  background: rgba(0, 0, 0, 0.8);
+  color: #fff;
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.1rem 0.38rem;
+  border-radius: 5px;
+}
+
+.list-item .list-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.list-item .list-title {
+  font-weight: 600;
+  font-size: 0.98rem;
+  line-height: 1.35;
+}
+
+.list-item .list-meta {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.list-item .list-meta .channel { color: var(--text); }
+
+.list-item .list-link {
+  font-size: 0.82rem;
+  color: #7ab8ff;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.list-item .list-link:hover { text-decoration: underline; }
+
+.list-item .list-desc {
+  font-size: 0.87rem;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
 
 /* empty state */
 
@@ -500,9 +612,6 @@ main { max-width: 1200px; margin: 0 auto; padding: 0 1.25rem 4rem; }
 
 dialog {
   width: min(560px, 92vw);
-  /* The modal must fit the viewport at any window height and must
-     always scroll inside itself - never grow past the window and never
-     push its own controls out of sight (issue #7). */
   max-height: calc(100vh - 2rem);
   overflow: auto;
   background: var(--surface);
@@ -513,12 +622,114 @@ dialog {
   box-shadow: 0 24px 80px rgba(0, 0, 0, 0.6);
 }
 
+/* The detail view is the wide dialog: full-screen layout, padding lives
+   in its header/body so the sticky header reaches the edges. */
+#modal {
+  width: min(1200px, 96vw);
+  padding: 0;
+}
+
 dialog::backdrop { background: rgba(0, 0, 0, 0.65); backdrop-filter: blur(3px); }
 
-#modal-close {
+.toolbar-btn {
+  margin-left: auto;
+  padding: 0.42rem 0.9rem;
+  font-size: 0.85rem;
+}
+
+/* ------------------------------------------------------ settings dialog */
+
+.settings-title {
+  font-size: 1.2rem;
+  margin: 0 0 0.4rem;
+  padding-right: 2.5rem;
+}
+
+.settings-intro {
+  color: var(--muted);
+  font-size: 0.85rem;
+  line-height: 1.5;
+  margin: 0 0 1rem;
+  overflow-wrap: anywhere;
+}
+
+.settings-intro code {
+  color: var(--text);
+  font-size: 0.8rem;
+}
+
+.settings-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  margin-bottom: 0.85rem;
+}
+
+.settings-label {
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.settings-field input {
+  font: inherit;
+  font-size: 0.9rem;
+  color: var(--text);
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.5rem 0.65rem;
+  width: 100%;
+}
+
+.settings-field input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.settings-note {
+  font-size: 0.78rem;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.settings-env {
+  background: var(--accent-soft);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.5rem 0.65rem;
+  margin: 0 0 0.9rem;
+}
+
+.settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  margin-top: 0.4rem;
+}
+
+.settings-status {
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.settings-status.ok { color: #7ee2a8; }
+.settings-status.error { color: #ffb4b4; }
+
+.detail-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 1.15rem 1.5rem 1rem;
+}
+
+#modal-close,
+#settings-close {
   position: absolute;
-  top: 0.75rem;
-  right: 0.75rem;
+  top: 0.85rem;
+  right: 0.9rem;
   background: var(--surface2);
   border: 1px solid var(--border);
   color: var(--muted);
@@ -528,28 +739,15 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.65); backdrop-filter: blur(3px); 
   cursor: pointer;
 }
 
-#pv-thumb {
-  width: 100%;
-  /* A tall thumbnail must not push the actions out of the viewport. */
-  max-height: 28vh;
-  object-fit: cover;
-  border-radius: 10px;
-  margin-bottom: 1rem;
-}
-
 #pv-title {
-  font-size: 1.2rem;
+  font-size: 1.35rem;
   line-height: 1.35;
-  margin: 0 0 0.75rem;
-  /* Two lines are enough to recognise the video; the full title is in
-     the tooltip. A long title must not push the actions down. */
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow: hidden;
+  margin: 0 0 0.6rem;
+  padding-right: 2.5rem;
+  overflow-wrap: anywhere;
 }
 
-.pv-badges { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.9rem; }
+.pv-badges { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.8rem; }
 
 .badge {
   font-size: 0.78rem;
@@ -562,16 +760,47 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.65); backdrop-filter: blur(3px); 
 
 .badge.channel { background: var(--accent-soft); border-color: transparent; color: var(--accent); font-weight: 600; }
 
-/* The description is capped and scrolls on its own: a long description
-   must not push the actions (and with them the Summarize button) out of
-   the visible box (issue #7). */
-#pv-snippet {
+.detail-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+  gap: 2rem;
+  padding: 1.35rem 1.5rem 1.75rem;
+  align-items: start;
+}
+
+@media (max-width: 860px) {
+  .detail-body { grid-template-columns: minmax(0, 1fr); gap: 1.4rem; }
+}
+
+.detail-heading {
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
   color: var(--muted);
-  font-size: 0.9rem;
-  line-height: 1.5;
+  margin: 0 0 0.55rem;
+}
+
+#pv-thumb {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: 10px;
+  margin-bottom: 1.1rem;
+  display: block;
+}
+
+#pv-thumb.hidden { display: none; }
+
+/* Full description: no cap and no inner scroll box. The dialog scrolls as
+   a whole, so the text is readable in full; newlines are preserved. */
+#pv-snippet {
+  color: var(--text);
+  font-size: 0.95rem;
+  line-height: 1.6;
   margin: 0 0 0.9rem;
-  max-height: 9rem;
-  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 #pv-url {
@@ -579,7 +808,7 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.65); backdrop-filter: blur(3px); 
   font-size: 0.85rem;
   color: #7ab8ff;
   overflow-wrap: anywhere;
-  margin-bottom: 1.2rem;
+  margin-bottom: 0.4rem;
 }
 
 .pv-actions { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; }
@@ -611,17 +840,28 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.65); backdrop-filter: blur(3px); 
 
 /* ------------------------------------------------------------- summary */
 
+.detail-summary {
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 1rem 1.15rem 1.2rem;
+  min-width: 0;
+}
+
 .pv-summary { margin: 0; }
 
-/* The result is capped and scrolls on its own: a long summary must not
-   make the modal grow past the viewport. */
+.summary-hint {
+  color: var(--muted);
+  font-size: 0.92rem;
+  line-height: 1.55;
+  margin: 0;
+}
+
+/* The summary is shown in full: no height cap, no inner scroll box. It
+   reads at body size and the dialog scrolls as a whole. */
 .summary-box {
-  margin-top: 0.9rem;
-  padding-top: 0.9rem;
-  border-top: 1px solid var(--border);
-  font-size: 0.9rem;
-  max-height: 40vh;
-  overflow-y: auto;
+  font-size: 1rem;
+  line-height: 1.65;
 }
 
 .summary-loading { color: var(--muted); }
@@ -635,17 +875,17 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.65); backdrop-filter: blur(3px); 
 .summary-meta strong { color: var(--text); }
 
 .summary-points {
-  margin: 0.5rem 0 0.7rem;
-  padding-left: 1.1rem;
-  line-height: 1.5;
+  margin: 0.75rem 0 0.9rem;
+  padding-left: 1.25rem;
+  line-height: 1.6;
 }
 
-.summary-points li { margin-bottom: 0.25rem; }
+.summary-points li { margin-bottom: 0.4rem; }
 
 .summary-abstract {
   color: var(--text);
-  line-height: 1.55;
-  margin: 0.5rem 0 0;
+  line-height: 1.65;
+  margin: 0.75rem 0 0;
 }
 
 .summary-note {

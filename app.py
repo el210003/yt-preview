@@ -22,7 +22,20 @@ import urllib.parse
 from email.utils import parsedate_to_datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
-from ytb.summarizer import SummarizerError, get_summary
+from ytb.summarizer import (
+    ENV_API_KEY,
+    ENV_BASE_URL,
+    ENV_MAX_TRANSCRIPT_CHARS,
+    ENV_MODEL,
+    SummarizerError,
+    clear_cache as clear_summary_cache,
+    config_file_path,
+    get_summary,
+    load_config,
+    load_file_config,
+    missing_parts,
+    save_config,
+)
 from ytb.trends import TrendsBusy, TrendsError, get_trends
 from ytb.transcript import TranscriptError
 from ytb.youtube_search import YouTubeSearchError, fetch_full_description, search_youtube
@@ -107,6 +120,8 @@ def make_handler():
                     return self._api_summary(parsed)
                 if path == "/api/version":
                     return self._api_version(parsed)
+                if path == "/api/settings":
+                    return self._api_settings_get()
                 return super().do_GET()
             self._cache_control = STATIC_CACHE_CONTROL
             if path in ("/", "/index.html"):
@@ -126,6 +141,14 @@ def make_handler():
             if path in ("/", "/index.html"):
                 return self._send_index(head_only=True)
             return super().do_HEAD()
+
+        def do_POST(self):
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            self._cache_control = None
+            if path == "/api/settings":
+                return self._api_settings_save()
+            return self._send_json({"error": "not found"}, status=404)
 
         def end_headers(self):
             # The cache policy is chosen per request: static files have to be
@@ -228,6 +251,103 @@ def make_handler():
                 {"build": build_id()},
                 headers={"Cache-Control": "no-store"},
             )
+
+        # ---------------------------------------------------------- settings
+
+        def _settings_payload(self):
+            """Current summarizer settings. The API key is never echoed.
+
+            Only the resolved non-secret fields and whether a key is set
+            are returned; environment overrides are reported so the UI can
+            say that a saved value will not win over the environment.
+            """
+            # The form edits the config files, so it shows what is saved
+            # there - not the environment value that currently overrides
+            # it. Whether the summary is actually configured is decided by
+            # the resolved config (env first), reported separately.
+            file_config = load_file_config()
+            effective = load_config()
+            env_overrides = [
+                key for env_name, key in (
+                    (ENV_BASE_URL, "base_url"),
+                    (ENV_MODEL, "model"),
+                    (ENV_API_KEY, "api_key"),
+                    (ENV_MAX_TRANSCRIPT_CHARS, "max_transcript_chars"),
+                ) if (os.environ.get(env_name) or "").strip()
+            ]
+            return {
+                "base_url": file_config.get("base_url") or "",
+                "model": file_config.get("model") or "",
+                "max_transcript_chars": file_config.get("max_transcript_chars"),
+                "api_key_set": bool(effective.get("api_key")),
+                "api_key_in_file": bool(file_config.get("api_key")),
+                "api_key_from_env": "api_key" in env_overrides,
+                "env_overrides": env_overrides,
+                "missing": missing_parts(effective),
+                "config_file": config_file_path(),
+            }
+
+        def _api_settings_get(self):
+            return self._send_json(
+                self._settings_payload(),
+                headers={"Cache-Control": "no-store"},
+            )
+
+        def _api_settings_save(self):
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length <= 0 or length > 65536:
+                return self._send_json({"error": "invalid request body"}, status=400)
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return self._send_json({"error": "invalid JSON"}, status=400)
+            if not isinstance(body, dict):
+                return self._send_json({"error": "invalid JSON"}, status=400)
+
+            base_url = str(body.get("base_url") or "").strip()
+            if base_url and not re.match(r"^https?://", base_url, re.IGNORECASE):
+                return self._send_json(
+                    {"error": "Base URL must start with http:// or https://",
+                     "field": "base_url"},
+                    status=400,
+                )
+            max_chars = body.get("max_transcript_chars")
+            if max_chars not in (None, ""):
+                try:
+                    number = int(str(max_chars).strip())
+                except (TypeError, ValueError):
+                    number = 0
+                if number <= 0:
+                    return self._send_json(
+                        {"error": "Max transcript characters must be a positive whole number.",
+                         "field": "max_transcript_chars"},
+                        status=400,
+                    )
+                max_chars = number
+            else:
+                max_chars = None
+
+            values = {
+                "base_url": base_url,
+                "model": str(body.get("model") or "").strip(),
+                "api_key": str(body.get("api_key") or "").strip(),
+                "max_transcript_chars": max_chars,
+            }
+            try:
+                saved_path = save_config(values)
+            except OSError as exc:
+                return self._send_json(
+                    {"error": f"Could not write the config file: {exc}"},
+                    status=500,
+                )
+            clear_summary_cache()  # new settings must not serve old summaries
+            payload = self._settings_payload()
+            payload["saved"] = True
+            payload["config_file"] = saved_path
+            return self._send_json(payload, headers={"Cache-Control": "no-store"})
 
         def _send_json(self, payload, status=200, headers=None):
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")

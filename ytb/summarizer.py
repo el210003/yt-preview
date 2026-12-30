@@ -222,6 +222,28 @@ def _positive_int(value) -> int | None:
     return number if number > 0 else None
 
 
+def _normalize_config(config: dict) -> dict:
+    result = {key: (str(config[key]).strip() if config.get(key) else None)
+              for key in CONFIG_KEYS}
+    result["max_transcript_chars"] = _positive_int(
+        config.get("max_transcript_chars"))
+    return result
+
+
+def load_file_config(paths: list[str] | None = None) -> dict:
+    """The configuration stored in the config files, ignoring the environment.
+
+    This is what the settings dialog edits: it must show what is saved in
+    the files even when an environment variable currently overrides it.
+    """
+    paths = config_paths() if paths is None else paths
+    config: dict = {}
+    for path in paths:
+        for key, value in _read_config_file(path).items():
+            config.setdefault(key, value)
+    return _normalize_config(config)
+
+
 def load_config(env: dict | None = None, paths: list[str] | None = None) -> dict:
     """The summarizer configuration.
 
@@ -247,11 +269,70 @@ def load_config(env: dict | None = None, paths: list[str] | None = None) -> dict
         if value and str(value).strip():
             config[key] = str(value).strip()
 
-    result = {key: (str(config[key]).strip() if config.get(key) else None)
-              for key in CONFIG_KEYS}
-    result["max_transcript_chars"] = _positive_int(
-        config.get("max_transcript_chars"))
-    return result
+    return _normalize_config(config)
+
+
+def config_file_path() -> str:
+    """The config file the settings dialog reads and writes."""
+    return config_paths()[0]
+
+
+def save_config(values: dict, path: str | None = None) -> str:
+    """Merge *values* into the user config file and return its path.
+
+    Unknown keys already in the file are preserved. A blank ``api_key``
+    keeps the stored key (the browser never receives it, so the user
+    cannot retype it accidentally); clear the key by editing the file.
+    Blank text fields and an invalid/empty ``max_transcript_chars``
+    remove that key from the file. The write is atomic (temp file +
+    replace) and the file is created with owner-only permissions where
+    the platform supports it.
+    """
+    path = config_file_path() if path is None else path
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+
+    for key in CONFIG_KEYS + OPTIONAL_CONFIG_KEYS:
+        if key not in values:
+            continue
+        value = values[key]
+        if key == "api_key":
+            text = "" if value is None else str(value).strip()
+            if text:
+                data[key] = text
+            # blank: keep whatever is already stored
+        elif key == "max_transcript_chars":
+            number = _positive_int(value)
+            if number is None:
+                data.pop(key, None)
+            else:
+                data[key] = number
+        else:
+            text = "" if value is None else str(value).strip()
+            if text:
+                data[key] = text
+            else:
+                data.pop(key, None)
+
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    tmp = path + ".tmp"
+    body = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    if os.name == "nt":
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(body)
+    else:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(body)
+    os.replace(tmp, path)
+    return path
 
 
 def missing_parts(config: dict) -> list[str]:

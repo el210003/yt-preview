@@ -13,6 +13,7 @@ const els = {
   trendsContext: $("trends-context"),
   trendsRefresh: $("trends-refresh"),
   sortBtns: [...document.querySelectorAll(".sort-btn")],
+  viewBtns: [...document.querySelectorAll(".view-btn")],
   status: $("status"),
   grid: $("grid"),
   empty: $("empty"),
@@ -31,12 +32,29 @@ const els = {
   copyFeedback: $("copy-feedback"),
   summaryBtn: $("pv-summary-btn"),
   summaryBox: $("pv-summary-box"),
+  summaryHint: $("pv-summary-hint"),
+  settingsBtn: $("settings-btn"),
+  settingsDialog: $("settings-dialog"),
+  settingsClose: $("settings-close"),
+  settingsCancel: $("settings-cancel"),
+  settingsForm: $("settings-form"),
+  settingsSave: $("settings-save"),
+  settingsStatus: $("settings-status"),
+  settingsFile: $("settings-file"),
+  settingsBaseUrl: $("settings-base-url"),
+  settingsModel: $("settings-model"),
+  settingsApiKey: $("settings-api-key"),
+  settingsKeyHint: $("settings-key-hint"),
+  settingsMaxChars: $("settings-max-chars"),
+  settingsEnvNote: $("settings-env-note"),
 };
 
 let items = [];
 let sortMode = "newest";
+let viewMode = "cards";  // cards | list
 let modalItem = null;
 const descCache = new Map();  // videoId -> full description
+const VIEW_PREFS_KEY = "yt-preview.view";
 
 // ---------------------------------------------------------------- helpers
 
@@ -159,6 +177,18 @@ function applySort(results) {
 
 function renderSkeletons() {
   els.empty.classList.add("hidden");
+  els.grid.classList.toggle("list-view", viewMode === "list");
+  if (viewMode === "list") {
+    els.grid.innerHTML = Array.from({ length: 6 }, () => `
+      <div class="list-item skeleton">
+        <div class="list-thumb"></div>
+        <div class="list-body">
+          <div class="line"></div>
+          <div class="line short"></div>
+        </div>
+      </div>`).join("");
+    return;
+  }
   els.grid.innerHTML = Array.from({ length: 8 }, () => `
     <div class="card skeleton">
       <div class="thumb-wrap"></div>
@@ -167,13 +197,46 @@ function renderSkeletons() {
     </div>`).join("");
 }
 
+function listMeta(it) {
+  return [
+    it.channel ? `<span class="channel">${escapeHTML(it.channel)}</span>` : "",
+    it.views ? escapeHTML(it.views) : "",
+    it.date ? escapeHTML(it.date) : "",
+  ].filter(Boolean).join(" · ");
+}
+
+function renderList() {
+  return items.map((it, i) => {
+    const href = safeHref(it.url);
+    return `
+    <article class="list-item" data-index="${i}" tabindex="0" role="button"
+             aria-label="${escapeHTML(it.title)}">
+      <div class="list-thumb">
+        ${it.thumbnail ? `<img src="${escapeHTML(it.thumbnail)}" alt="" loading="lazy">` : ""}
+        ${it.duration ? `<span class="duration">${escapeHTML(it.duration)}</span>` : ""}
+      </div>
+      <div class="list-body">
+        <div class="list-title">${escapeHTML(it.title)}</div>
+        <div class="list-meta">${listMeta(it)}</div>
+        ${href ? `<a class="list-link" href="${escapeHTML(href)}" target="_blank" rel="noopener">${escapeHTML(it.url)}</a>` : ""}
+        ${it.snippet ? `<div class="list-desc">${escapeHTML(it.snippet)}</div>` : ""}
+      </div>
+    </article>`;
+  }).join("");
+}
+
 function renderGrid() {
+  els.grid.classList.toggle("list-view", viewMode === "list");
   if (!items.length) {
     els.grid.innerHTML = "";
     els.empty.classList.remove("hidden");
     return;
   }
   els.empty.classList.add("hidden");
+  if (viewMode === "list") {
+    els.grid.innerHTML = renderList();
+    return;
+  }
   els.grid.innerHTML = items.map((it, i) => `
     <article class="card" data-index="${i}" tabindex="0" role="button"
              aria-label="${escapeHTML(it.title)}">
@@ -226,6 +289,7 @@ function openModal(item) {
 
   els.copyFeedback.classList.add("hidden");
   resetSummary();  // a new video: the old summary must not stay visible
+  els.modal.scrollTop = 0;  // a new video starts at the top of the detail view
   els.modal.showModal();
   loadFullDescription(item);  // upgrade to full description in the background
 }
@@ -299,6 +363,7 @@ function resetSummary() {
     els.summaryBox.classList.add("hidden");
     els.summaryBox.innerHTML = "";
   }
+  if (els.summaryHint) els.summaryHint.classList.remove("hidden");
   if (els.summaryBtn) {
     els.summaryBtn.disabled = false;
     els.summaryBtn.textContent = "✨ Summarize this video";
@@ -311,8 +376,10 @@ async function loadSummary(item) {
 
   const requestId = ++summaryState.requestId;
   if (els.summaryBtn) els.summaryBtn.disabled = true;
+  if (els.summaryHint) els.summaryHint.classList.add("hidden");
   els.summaryBox.classList.remove("hidden");
   els.summaryBox.innerHTML = '<div class="summary-loading">Summarizing…</div>';
+  revealSummaryOnNarrowScreens();
 
   try {
     const res = await fetch(`/api/summary?v=${encodeURIComponent(vid)}`);
@@ -382,6 +449,14 @@ function renderSummaryError(state, message) {
   els.summaryBox.innerHTML =
     `<div class="${kind}" data-state="${escapeHTML(state)}">${escapeHTML(text)}</div>`;
   els.summaryBox.classList.remove("hidden");
+}
+
+// On narrow screens the detail view stacks: the summary pane sits below
+// the description. Bring it into view once the button that asked for it
+// starts loading, so the result is not hidden below the fold.
+function revealSummaryOnNarrowScreens() {
+  if (!els.summaryBox || !window.matchMedia("(max-width: 860px)").matches) return;
+  els.summaryBox.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 
 // ---------------------------------------------------------------- trends
@@ -859,15 +934,41 @@ els.sortBtns.forEach((btn) => {
   });
 });
 
+function setViewMode(mode, { persist = true } = {}) {
+  viewMode = mode === "list" ? "list" : "cards";
+  els.viewBtns.forEach((b) => {
+    const active = b.dataset.view === viewMode;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+  if (els.grid.querySelector(".skeleton")) renderSkeletons();
+  else if (items.length || els.grid.children.length) renderGrid();
+  if (persist) {
+    try { localStorage.setItem(VIEW_PREFS_KEY, viewMode); } catch { /* unavailable */ }
+  }
+}
+
+els.viewBtns.forEach((btn) => {
+  btn.addEventListener("click", () => setViewMode(btn.dataset.view));
+});
+
+// The last chosen layout is remembered across reloads.
+(function loadViewPref() {
+  let saved = "";
+  try { saved = localStorage.getItem(VIEW_PREFS_KEY) || ""; } catch { /* unavailable */ }
+  setViewMode(saved, { persist: false });
+})();
+
 els.grid.addEventListener("click", (e) => {
-  const card = e.target.closest(".card[data-index]");
-  if (card) openModal(items[Number(card.dataset.index)]);
+  if (e.target.closest("a")) return;  // the list's link opens YouTube directly
+  const entry = e.target.closest("[data-index]");
+  if (entry) openModal(items[Number(entry.dataset.index)]);
 });
 
 els.grid.addEventListener("keydown", (e) => {
   if (e.key !== "Enter") return;
-  const card = e.target.closest(".card[data-index]");
-  if (card) openModal(items[Number(card.dataset.index)]);
+  const entry = e.target.closest("[data-index]");
+  if (entry && !e.target.closest("a")) openModal(items[Number(entry.dataset.index)]);
 });
 
 els.modalClose.addEventListener("click", () => els.modal.close());
@@ -898,6 +999,109 @@ els.copy.addEventListener("click", async () => {
 if (els.summaryBtn) {
   els.summaryBtn.addEventListener("click", () => {
     if (modalItem) loadSummary(modalItem);
+  });
+}
+
+// ---------------------------------------------------------------- settings
+
+function setSettingsStatus(text, kind = "") {
+  els.settingsStatus.textContent = text;
+  els.settingsStatus.classList.toggle("ok", kind === "ok");
+  els.settingsStatus.classList.toggle("error", kind === "error");
+}
+
+function renderSettings(data) {
+  els.settingsBaseUrl.value = data.base_url || "";
+  els.settingsModel.value = data.model || "";
+  els.settingsMaxChars.value = data.max_transcript_chars ?? "";
+  els.settingsApiKey.value = "";
+  els.settingsFile.textContent = data.config_file || "config.json";
+
+  if (data.api_key_from_env) {
+    els.settingsApiKey.placeholder = "Set by environment variable";
+  } else if (data.api_key_set) {
+    els.settingsApiKey.placeholder = "Saved — leave blank to keep";
+  } else {
+    els.settingsApiKey.placeholder = "sk-…";
+  }
+  if (data.api_key_from_env) {
+    els.settingsKeyHint.textContent = "The API key comes from the environment and overrides the saved file.";
+  } else if (data.api_key_set) {
+    els.settingsKeyHint.textContent = "A key is saved. Leave this blank to keep it.";
+  } else {
+    els.settingsKeyHint.textContent = "No key saved yet.";
+  }
+
+  const envKeys = Array.isArray(data.env_overrides) ? data.env_overrides : [];
+  if (envKeys.length) {
+    els.settingsEnvNote.textContent =
+      `Set by environment variables (they take precedence over the saved file): ${envKeys.join(", ")}.`;
+    els.settingsEnvNote.classList.remove("hidden");
+  } else {
+    els.settingsEnvNote.classList.add("hidden");
+  }
+}
+
+async function openSettings() {
+  setSettingsStatus("Loading…");
+  if (!els.settingsDialog.open) els.settingsDialog.showModal();
+  try {
+    const res = await fetch(`/api/settings?ts=${Date.now()}`, { cache: "no-store" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setSettingsStatus(data.error || `Could not load settings (HTTP ${res.status}).`, "error");
+      return;
+    }
+    renderSettings(data);
+    setSettingsStatus("");
+  } catch (err) {
+    setSettingsStatus(`Could not load settings: ${err.message}`, "error");
+  }
+}
+
+async function saveSettings() {
+  const payload = {
+    base_url: els.settingsBaseUrl.value.trim(),
+    model: els.settingsModel.value.trim(),
+    api_key: els.settingsApiKey.value.trim(),
+    max_transcript_chars: els.settingsMaxChars.value.trim(),
+  };
+  setSettingsStatus("Saving…");
+  els.settingsSave.disabled = true;
+  try {
+    const res = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setSettingsStatus(data.error || `Save failed (HTTP ${res.status}).`, "error");
+      if (data.field === "base_url") els.settingsBaseUrl.focus();
+      if (data.field === "max_transcript_chars") els.settingsMaxChars.focus();
+      return;
+    }
+    renderSettings(data);
+    setSettingsStatus(`Saved to ${data.config_file || "config.json"}`, "ok");
+  } catch (err) {
+    setSettingsStatus(`Save failed: ${err.message}`, "error");
+  } finally {
+    els.settingsSave.disabled = false;
+  }
+}
+
+if (els.settingsBtn) els.settingsBtn.addEventListener("click", openSettings);
+if (els.settingsClose) els.settingsClose.addEventListener("click", () => els.settingsDialog.close());
+if (els.settingsCancel) els.settingsCancel.addEventListener("click", () => els.settingsDialog.close());
+if (els.settingsForm) {
+  els.settingsForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    saveSettings();
+  });
+}
+if (els.settingsDialog) {
+  els.settingsDialog.addEventListener("click", (e) => {
+    if (e.target === els.settingsDialog) els.settingsDialog.close();
   });
 }
 

@@ -90,11 +90,19 @@
       <button id="search-btn">Search</button>
     </div>
 
-    <div class="sort-row" role="group" aria-label="Sort results">
-      <span class="sort-label">Sort</span>
-      <button class="sort-btn" data-sort="relevance">Relevance</button>
-      <button class="sort-btn active" data-sort="newest">Newest</button>
-      <button class="sort-btn" data-sort="oldest">Oldest</button>
+    <div class="results-toolbar">
+      <div class="sort-row" role="group" aria-label="Sort results">
+        <span class="sort-label">Sort</span>
+        <button class="sort-btn" data-sort="relevance">Relevance</button>
+        <button class="sort-btn active" data-sort="newest">Newest</button>
+        <button class="sort-btn" data-sort="oldest">Oldest</button>
+      </div>
+      <div class="view-row" role="group" aria-label="Result layout">
+        <span class="sort-label">View</span>
+        <button class="view-btn active" data-view="cards">Cards</button>
+        <button class="view-btn" data-view="list">List</button>
+      </div>
+      <button id="settings-btn" type="button" class="btn-ghost toolbar-btn">⚙ Settings</button>
     </div>
   </section>
 
@@ -110,41 +118,97 @@
     </div>
   </main>
 
-  <!-- Preview modal -->
+  <!-- Preview dialog: a full-screen detail view.
+       The header (title, badges, actions) is sticky at the top so the
+       Summarize control is visible the moment the dialog opens and stays
+       reachable while reading (issue #7). Below it the body is split into
+       two columns: the video details (thumbnail, full description, URL)
+       on the left and the AI summary on the right. The whole dialog
+       scrolls; neither the description nor the summary is clipped into a
+       small inner scroll box, so both are readable in full. -->
   <dialog id="modal">
-    <button id="modal-close" aria-label="Close">✕</button>
-    <img id="pv-thumb" alt="">
-    <h2 id="pv-title"></h2>
-    <div class="pv-badges">
-      <span id="pv-channel" class="badge channel"></span>
-      <span id="pv-duration" class="badge hidden"></span>
-      <span id="pv-views" class="badge hidden"></span>
-      <span id="pv-date" class="badge hidden"></span>
-    </div>
-    <!-- The actions sit at the top of the modal, right under the badges.
-         The Summarize control has to be visible the moment the modal
-         opens, without scrolling inside the modal (issue #7): it used
-         to be the last element of the modal, so a long description
-         pushed it out of the visible box. -->
-    <div class="pv-actions">
-      <a id="pv-open" class="btn-primary" href="#" target="_blank" rel="noopener">Open on YouTube ↗</a>
-      <button id="pv-copy" class="btn-ghost">Copy link</button>
-      <button id="pv-summary-btn" type="button" class="btn-ghost">✨ Summarize this video</button>
-    </div>
-    <div id="copy-feedback" class="hidden">Link copied ✓</div>
-
-    <!-- Summary: the transcript of the video is summarized by the
-         configured external provider. Every state (no transcript, not
-         available, broken fetch, provider error, …) has its own
-         message, so "this video has no transcript" never looks like a
-         crash. The result appears right under the button that asked for
-         it; the button itself stays where it is. -->
-    <div class="pv-summary">
-      <div id="pv-summary-box" class="summary-box hidden" aria-live="polite"></div>
+    <div class="detail-head">
+      <button id="modal-close" aria-label="Close">✕</button>
+      <h2 id="pv-title"></h2>
+      <div class="pv-badges">
+        <span id="pv-channel" class="badge channel"></span>
+        <span id="pv-duration" class="badge hidden"></span>
+        <span id="pv-views" class="badge hidden"></span>
+        <span id="pv-date" class="badge hidden"></span>
+      </div>
+      <div class="pv-actions">
+        <a id="pv-open" class="btn-primary" href="#" target="_blank" rel="noopener">Open on YouTube ↗</a>
+        <button id="pv-copy" class="btn-ghost">Copy link</button>
+        <button id="pv-summary-btn" type="button" class="btn-ghost">✨ Summarize this video</button>
+      </div>
+      <div id="copy-feedback" class="hidden">Link copied ✓</div>
     </div>
 
-    <p id="pv-snippet"></p>
-    <a id="pv-url" href="#" target="_blank" rel="noopener"></a>
+    <div class="detail-body">
+      <section class="detail-info" aria-label="Video details">
+        <img id="pv-thumb" alt="">
+        <h3 class="detail-heading">Description</h3>
+        <p id="pv-snippet"></p>
+        <a id="pv-url" href="#" target="_blank" rel="noopener"></a>
+      </section>
+
+      <!-- Summary: the transcript of the video is summarized by the
+           configured external provider. Every state (no transcript, not
+           available, broken fetch, provider error, …) has its own
+           message, so "this video has no transcript" never looks like a
+           crash. The result renders in full height inside the right
+           column; the dialog itself scrolls. -->
+      <section class="detail-summary" aria-label="AI summary">
+        <h3 class="detail-heading">Summary</h3>
+        <div class="pv-summary">
+          <p id="pv-summary-hint" class="summary-hint">Click “✨ Summarize this video” to get an AI summary of the transcript.</p>
+          <div id="pv-summary-box" class="summary-box hidden" aria-live="polite"></div>
+        </div>
+      </section>
+    </div>
+  </dialog>
+
+  <!-- Settings dialog: configure the OpenAI-compatible provider used by
+       the AI summary. Saved to config.json next to app.py; the API key is
+       never sent back to the browser, only whether one is stored. -->
+  <dialog id="settings-dialog">
+    <button id="settings-close" type="button" aria-label="Close">✕</button>
+    <h2 class="settings-title">Summary settings</h2>
+    <p class="settings-intro">
+      Configure the OpenAI-compatible provider used by
+      “✨ Summarize this video”. Values are saved to
+      <code id="settings-file">config.json</code>.
+    </p>
+    <form id="settings-form" novalidate>
+      <label class="settings-field">
+        <span class="settings-label">Base URL</span>
+        <input id="settings-base-url" type="url" autocomplete="off"
+               placeholder="https://api.openai.com/v1">
+      </label>
+      <label class="settings-field">
+        <span class="settings-label">Model</span>
+        <input id="settings-model" type="text" autocomplete="off"
+               placeholder="gpt-4o-mini">
+      </label>
+      <label class="settings-field">
+        <span class="settings-label">API key</span>
+        <input id="settings-api-key" type="password" autocomplete="new-password"
+               placeholder="sk-…">
+        <small id="settings-key-hint" class="settings-note"></small>
+      </label>
+      <label class="settings-field">
+        <span class="settings-label">Max transcript characters (optional)</span>
+        <input id="settings-max-chars" type="number" min="1" step="1"
+               placeholder="200000">
+        <small class="settings-note">Default 200,000. Lower it for a model with a small context window.</small>
+      </label>
+      <p id="settings-env-note" class="settings-note settings-env hidden"></p>
+      <div class="settings-actions">
+        <button type="submit" id="settings-save" class="btn-primary">Save</button>
+        <button type="button" id="settings-cancel" class="btn-ghost">Cancel</button>
+        <span id="settings-status" class="settings-status" aria-live="polite"></span>
+      </div>
+    </form>
   </dialog>
 
   <script src="app.js"></script>
