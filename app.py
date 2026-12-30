@@ -40,7 +40,22 @@ from ytb.trends import TrendsBusy, TrendsError, get_trends
 from ytb.transcript import TranscriptError
 from ytb.youtube_search import YouTubeSearchError, fetch_full_description, search_youtube
 
-STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+
+def _static_dir() -> str:
+    """The directory of the served assets.
+
+    In a frozen build (PyInstaller one-file) the code runs from a temporary
+    extraction directory; the assets are bundled there under ``static/``.
+    """
+    if getattr(sys, "frozen", False):
+        base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.executable)))
+        bundled = os.path.join(base, "static")
+        if os.path.isdir(bundled):
+            return bundled
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+
+
+STATIC_DIR = _static_dir()
 
 # The files that make up a "build". Whenever one of them changes the build
 # id changes, so a browser can tell an old client from the current one.
@@ -427,14 +442,19 @@ def make_handler():
     return Handler
 
 
+def create_server(host="127.0.0.1", port=8000) -> ThreadingHTTPServer:
+    """A threaded server for the UI; port 0 asks the OS for a free port."""
+    return ThreadingHTTPServer((host, port), make_handler())
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Search and browse YouTube titles.")
     parser.add_argument("--port", type=int, default=8000, help="Port (default: 8000)")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     args = parser.parse_args(argv)
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler())
-    print(f"YouTube Title Browser at http://{args.host}:{args.port}  (Ctrl+C to stop)")
+    server = create_server(args.host, args.port)
+    print(f"YouTube Title Browser at http://{args.host}:{server.server_address[1]}  (Ctrl+C to stop)")
     print(f"build {build_id()}")
     try:
         server.serve_forever()

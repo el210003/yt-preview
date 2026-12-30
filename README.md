@@ -58,6 +58,37 @@ Command-line options:
 --host HOST      Bind address (default: 127.0.0.1)
 ```
 
+## Desktop window (optional)
+
+The same UI can run in its own window instead of a browser tab, using the
+system web view (WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux)
+through [pywebview](https://pywebview.flowrl.com/) — no Electron, no Chromium
+bundle.
+
+```bash
+pip install -r requirements-desktop.txt
+python desktop.py          # add --debug for the web view developer tools
+```
+
+- The server binds a free port on `127.0.0.1` for the lifetime of the window;
+  `python app.py` is unchanged.
+- Links that open a new window (e.g. **Open on YouTube ↗**) open in the default
+  browser.
+- Windows needs the WebView2 runtime (preinstalled on Windows 11 and updated
+  Windows 10); Linux needs `python3-gi` and `gir1.2-webkit2-4.1`.
+
+### Standalone exe
+
+`build-desktop.bat` freezes the app with PyInstaller into
+`dist\YouTubeTitleBrowser.exe` (single file, no Python install needed):
+
+```bat
+build-desktop.bat
+```
+
+In the frozen build `config.json` is read/written next to the executable
+(portable install), falling back to `~/.yt-preview/config.json` for reading.
+
 ## Trending searches
 
 The **🔥 Trending** button opens a panel with two pickers:
@@ -312,7 +343,10 @@ at all it says so in the status line instead of doing nothing.
 youtube-title-browser/
 ├── README.md
 ├── requirements.txt
+├── requirements-desktop.txt  # pywebview (optional desktop shell)
 ├── app.py               # Entry point: starts the local web server
+├── desktop.py           # Optional desktop window (pywebview, system web view)
+├── build-desktop.bat    # Builds dist\YouTubeTitleBrowser.exe with PyInstaller
 ├── ytb/
 │   ├── __init__.py
 │   ├── youtube_search.py # Live YouTube search (scrapes public results page)

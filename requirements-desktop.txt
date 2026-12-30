@@ -1,0 +1,3 @@
+# Optional desktop shell (native window backed by the system web view).
+# The CLI/server app itself needs no third-party dependency.
+pywebview>=6.0

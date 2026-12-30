@@ -4,6 +4,11 @@ server.log
 .venv/
 venv/
 
+# PyInstaller desktop build output
+build/
+dist/
+*.spec
+
 # Local configuration of the summarizer: it can hold an API key.
 config.json
 *.local.json

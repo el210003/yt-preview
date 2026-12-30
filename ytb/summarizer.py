@@ -26,6 +26,7 @@ import json
 import os
 import re
 import socket
+import sys
 import threading
 import urllib.error
 import urllib.parse
@@ -187,8 +188,13 @@ class _UpstreamUnreachable(Exception):
 
 def config_paths() -> list[str]:
     """The config files, most specific first."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    app_dir = os.path.dirname(here)  # the directory app.py lives in
+    if getattr(sys, "frozen", False):
+        # A frozen build runs from a temporary extraction directory; the
+        # config belongs next to the executable (portable install).
+        app_dir = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        here = os.path.dirname(os.path.abspath(__file__))
+        app_dir = os.path.dirname(here)  # the directory app.py lives in
     return [
         os.path.join(app_dir, "config.json"),
         os.path.join(os.path.expanduser("~"), ".yt-preview", "config.json"),
