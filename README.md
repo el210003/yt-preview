@@ -6,8 +6,9 @@ A small local program to **search YouTube and browse video titles with their pre
 
 - **Live YouTube search** — searches YouTube's public results directly. No API key, no account.
 - **Card grid results** — thumbnails with duration badges, channel, views and publish date at a glance.
-- **Preview modal** — click any card for full context: channel, description, views, duration, date, URL.
-- **AI summary** — summarize the video from its transcript with any OpenAI-compatible provider (opt-in, needs your own key). The button is always visible in the preview modal.
+- **List view** — switch the results to a compact list with thumbnails, YouTube links and a short description; the choice is remembered across reloads.
+- **Detail view** — click any card to open a full-size detail dialog: channel, full description, views, duration, date, URL, and the AI summary side by side.
+- **AI summary** — summarize the video from its transcript with any OpenAI-compatible provider (opt-in, needs your own key). The button is always visible in the detail view's sticky header.
 - **Sort** — by relevance, newest or oldest (live videos sort as newest).
 - **Select & open** — open the video on YouTube or copy its URL.
 - **100% local** — the server runs on your machine; results are cached briefly in memory.
@@ -41,12 +42,14 @@ Then open **http://127.0.0.1:8000** in your browser, type a query and press **Se
 | Action | How |
 |---|---|
 | Search YouTube | Type in the search bar, press Enter or click Search |
-| View preview context | Click any result card |
-| Open video | "Open on YouTube ↗" button in the modal |
+| View video details | Click any result card (full-size detail view) |
+| Open video | "Open on YouTube ↗" button in the detail view |
 | Copy URL | "Copy link" button |
 | Sort results | Relevance / Newest / Oldest segmented control |
+| Switch layout | Cards / List toggle next to the sort control |
 | Browse trending searches | "🔥 Trending" button, then pick a **Location** and a **Category** |
-| Summarize a video | "✨ Summarize this video" button in the preview modal (always visible, no scrolling needed) |
+| Summarize a video | "✨ Summarize this video" button in the detail view header (always visible, no scrolling needed) |
+| Configure the summarizer | "⚙ Settings" button next to the Sort/View controls — edits base URL, model, API key and transcript cap, saved to `config.json` |
 
 Command-line options:
 
@@ -109,20 +112,31 @@ Phase 2 (getting the transcript from the audio with speech-to-text) is
 
 ### Where the button is
 
-The **✨ Summarize this video** button sits in the action row of the preview
-modal, right under the title: **"Open on YouTube ↗"**, **"Copy link"** and
-**"✨ Summarize this video"** stand next to each other, so the control is
-visible the moment the modal opens - the user never has to scroll inside
-the modal to find it, and the button is never hidden (no key configured,
-no transcript - it always says what is wrong instead).
+The **✨ Summarize this video** button sits in the action row of the detail
+view's sticky header, right under the title: **"Open on YouTube ↗"**,
+**"Copy link"** and **"✨ Summarize this video"** stand next to each other,
+so the control is visible the moment the dialog opens and stays reachable
+while reading - the button is never hidden (no key configured, no
+transcript - it always says what is wrong instead).
 
-The result appears right under the button that asked for it.
-
-The modal itself is capped: it has its own `max-height` and scrolls
-**inside itself**, and the description has its own scroll, so neither a long
-description nor a long summary can grow the modal past the window.
+The detail view is a full-screen dialog (up to 1200px wide) split into two
+columns: the video details (thumbnail, full description, URL) on the left
+and the summary on the right, stacking on narrow screens. The result renders
+in full in the summary column - no height cap or small inner scroll box. The
+dialog has an explicit `max-height` and scrolls **inside itself**, so a long
+description or summary stays readable and never pushes the sticky header out
+of the window.
 
 ### Configuration
+
+Use the **⚙ Settings** button in the UI to edit the base URL, model, API
+key and optional transcript cap. Saving writes `config.json` next to
+`app.py`; the API key is never sent back to the browser (the field shows
+only whether a key is stored, and leaving it blank keeps the saved key).
+The dialog reads the values stored in the config file (`config.json` next
+to `app.py`, falling back to `~/.yt-preview/config.json`) every time it
+opens. Environment variables still win over the saved file at runtime, and
+the dialog says which fields are set that way.
 
 The configuration is read from the environment first, then from a JSON
 config file:

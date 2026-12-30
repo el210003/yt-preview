@@ -13,7 +13,9 @@ control, and nothing said that there was more below.
 The fix puts the control in the always visible part of the modal (the action
 row at the top) and gives the modal an explicit ``max-height`` plus an
 ``overflow`` that makes it scroll inside itself, so it can never outgrow the
-viewport.
+viewport. Since issue #7 the preview is a full-screen detail view with a
+sticky header: the description and summary are no longer capped into small
+inner scroll boxes; the dialog itself scrolls and both are shown in full.
 
 These tests are **source level checks**: they assert where the control sits
 in the markup and what the stylesheet says about the modal. They do NOT
@@ -261,28 +263,35 @@ class TestModalFitsTheViewport(unittest.TestCase):
             f"the dialog must scroll inside itself, overflow is {overflow!r}",
         )
 
-    def test_the_description_snippet_is_capped(self):
-        # A long description must not push everything below it (and with
-        # it the Summarize button) out of the visible box.
+    def test_the_description_is_shown_in_full(self):
+        # The detail view is a full-size reader: the description must not
+        # be clipped into a small inner scroll box. The dialog scrolls as
+        # a whole; the header with the Summarize button stays sticky.
         rule = self.rules.get("#pv-snippet")
         self.assertIsNotNone(rule, "there must be a rule for the snippet")
         max_height = rule.get("max-height")
-        self.assertTrue(max_height, "the snippet needs a max-height")
-        self.assertNotEqual(max_height, "none")
+        self.assertIn(max_height, (None, "none"),
+                      f"the snippet must not be height-capped: {max_height!r}")
         overflow = rule.get("overflow-y") or rule.get("overflow") or ""
-        self.assertIn(
+        self.assertNotIn(
             overflow, SCROLLABLE,
-            f"the snippet must scroll on its own, overflow is {overflow!r}",
+            f"the snippet must not scroll on its own, overflow is {overflow!r}",
         )
 
-    def test_the_summary_result_is_capped(self):
-        # A long summary must not make the modal grow past the viewport
-        # either.
+    def test_the_summary_is_shown_in_full(self):
+        # Same for the summary: it renders in full height in its column and
+        # the dialog scrolls, so a long summary is readable without a tiny
+        # inner scroll area.
         rule = self.rules.get(".summary-box")
         self.assertIsNotNone(rule, "there must be a rule for the summary box")
         max_height = rule.get("max-height")
-        self.assertTrue(max_height, "the summary result needs a max-height")
-        self.assertNotEqual(max_height, "none")
+        self.assertIn(max_height, (None, "none"),
+                      f"the summary must not be height-capped: {max_height!r}")
+        overflow = rule.get("overflow-y") or rule.get("overflow") or ""
+        self.assertNotIn(
+            overflow, SCROLLABLE,
+            f"the summary must not scroll on its own, overflow is {overflow!r}",
+        )
 
 
 class TestServedPage(unittest.TestCase):
